@@ -47,6 +47,7 @@ pub const TEXT_EDITOR_HINT: u32 = N500;
 // Status & accents
 pub const ACCENT_WARNING: u32 = 0xffb200;
 pub const ACCENT_ERROR: u32 = 0xff3d2f;
+#[allow(dead_code)]
 pub const ACCENT_SUCCESS: u32 = 0x009f20;
 pub const AVATAR_RED: u32 = 0xe62315;
 

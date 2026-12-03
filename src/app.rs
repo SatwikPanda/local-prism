@@ -60,7 +60,6 @@ pub enum ActiveMenu {
     DashboardImport,
     ProjectRow(String),
     ProjectMenu,
-    CompileOptions,
     ZoomOptions,
     PreviewMoreOptions,
 }
@@ -102,7 +101,6 @@ pub struct WorkspaceState {
     pub outline: Vec<OutlineEntry>,
     pub stats: DocumentStats,
     pub compile_result: CompileResult,
-    pub realtime_compile: bool,
     pub tools_open: bool,
     pub tools_tab: ToolsTab,
     pub zoom: ZoomLevel,
@@ -472,7 +470,6 @@ impl PrismApp {
             outline,
             stats,
             compile_result,
-            realtime_compile: true,
             tools_open: false,
             tools_tab: ToolsTab::ProjectInfo,
             zoom: ZoomLevel::Fit,
@@ -510,16 +507,14 @@ impl PrismApp {
         if active_file == w.project.summary.active_main_file || active_file.ends_with(".tex") {
             w.outline = parse_outline(&new_text);
             w.stats = compute_stats(&new_text);
-            if w.realtime_compile {
-                w.compile_result = compile_project(
-                    &self.storage.project_dir(&w.project.summary.id),
-                    &active_file,
-                    &new_text,
-                    &w.project.files,
-                    w.project.summary.tex_engine,
-                    false,
-                );
-            }
+            w.compile_result = compile_project(
+                &self.storage.project_dir(&w.project.summary.id),
+                &active_file,
+                &new_text,
+                &w.project.files,
+                w.project.summary.tex_engine,
+                false,
+            );
         }
         cx.notify();
     }
@@ -816,6 +811,51 @@ impl PrismApp {
         self.show_toast(format!("Compiled with {label}"), cx);
     }
 
+    pub fn download_current_pdf(&mut self, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &self.screen else {
+            return;
+        };
+        let project_id = w.project.summary.id.clone();
+        let project_name = w.project.summary.name.clone();
+        let main_file = w.project.summary.active_main_file.clone();
+        let source = w.file_buffers.get(&main_file).cloned().unwrap_or_default();
+        let engine = w.project.summary.tex_engine;
+
+        let sanitized: String = project_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let stem = sanitized.trim();
+        let file_stem = if stem.is_empty() {
+            "prism-document"
+        } else {
+            stem
+        };
+
+        let download_dir = dirs::download_dir()
+            .or_else(dirs::desktop_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let out_path = download_dir.join(format!("{file_stem}.pdf"));
+
+        match crate::latex::pdf_export::export_project_pdf(
+            &self.storage.project_dir(&project_id),
+            &main_file,
+            &source,
+            engine,
+            &out_path,
+        ) {
+            Ok(_) => self.show_toast(format!("Saved PDF to {}", out_path.display()), cx),
+            Err(e) => self.show_toast(format!("PDF export failed: {e}"), cx),
+        }
+    }
+
     pub fn set_engine(&mut self, engine: TexEngine, cx: &mut Context<Self>) {
         self.open_menu = None;
         if let AppScreen::Workspace(w) = &mut self.screen {
@@ -1048,9 +1088,10 @@ impl PrismApp {
 
 impl Render for PrismApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_width = f32::from(window.bounds().size.width);
         let main_view = match &self.screen {
             AppScreen::Dashboard => render_dashboard(self, cx),
-            AppScreen::Workspace(ws) => render_workspace(self, ws, cx),
+            AppScreen::Workspace(ws) => render_workspace(self, ws, window_width, cx),
         };
 
         let overlay = match &self.screen {

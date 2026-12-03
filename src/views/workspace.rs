@@ -15,7 +15,12 @@ use crate::theme::{
 };
 use crate::views::dashboard::menu_row;
 
-pub fn render_workspace(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div {
+pub fn render_workspace(
+    app: &PrismApp,
+    ws: &WorkspaceState,
+    window_width: f32,
+    cx: &mut Context<PrismApp>,
+) -> Div {
     let project_dir = app.storage.project_dir(&ws.project.summary.id);
     let active_tab_item = ws.open_tabs.get(ws.active_tab).cloned();
     let is_chat_tab = matches!(active_tab_item, Some(OpenTab::Chat(_)));
@@ -362,6 +367,11 @@ pub fn render_workspace(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pr
                         },
                     )
                 } else {
+                    let preview_pane_width = if ws.preview_fullscreen {
+                        (window_width - 16.0).max(320.0)
+                    } else {
+                        ws.right_pane_width
+                    };
                     render_pdf_preview(
                         &project_dir,
                         &ws.compile_result,
@@ -369,21 +379,8 @@ pub fn render_workspace(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pr
                         ws.rotation_deg,
                         ws.current_page,
                         ws.highlighted_heading.as_deref(),
+                        preview_pane_width,
                         PdfPreviewActions {
-                            on_compile: {
-                                let e = app_entity.clone();
-                                Rc::new(move |_, cx| {
-                                    e.update(cx, |this, cx| this.run_compile(cx));
-                                })
-                            },
-                            on_toggle_compile_menu: {
-                                let e = app_entity.clone();
-                                Rc::new(move |_, cx| {
-                                    e.update(cx, |this, cx| {
-                                        this.toggle_menu(ActiveMenu::CompileOptions, cx);
-                                    });
-                                })
-                            },
                             on_toggle_zoom_menu: {
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
@@ -394,8 +391,8 @@ pub fn render_workspace(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pr
                             },
                             on_download_pdf: {
                                 let e = app_entity.clone();
-                                Rc::new(move |window, cx| {
-                                    e.update(cx, |this, cx| this.open_export_modal(window, cx));
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.download_current_pdf(cx));
                                 })
                             },
                             on_toggle_more_menu: {
@@ -1294,65 +1291,6 @@ pub fn render_workspace_overlays(
                     .child(menu_row("LuaLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
                         this.set_engine(TexEngine::LuaLaTeX, cx);
                     }))),
-            )
-        }
-        ActiveMenu::CompileOptions => {
-            let right_offset = ws.right_pane_width - 170.0;
-            Some(
-                div()
-                    .absolute()
-                    .top(px(60.0))
-                    .right(px(right_offset.max(120.0)))
-                    .w(px(210.0))
-                    .p(px(6.0))
-                    .rounded(px(14.0))
-                    .bg(color(N50))
-                    .border_1()
-                    .border_color(color(N150))
-                    .shadow(menu_shadow())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id("toggle-realtime-compile")
-                            .h(px(36.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(0xf1f1f1)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                        w.realtime_compile = !w.realtime_compile;
-                                    }
-                                    this.open_menu = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .size(px(16.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(color(0x737373))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(ws.realtime_compile, |d| {
-                                        d.bg(color(N900)).child(icon("check", 11.0, color(N50)))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(N900))
-                                    .child("Realtime compilation"),
-                            ),
-                    ),
             )
         }
         ActiveMenu::ZoomOptions => {

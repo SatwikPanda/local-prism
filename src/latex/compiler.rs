@@ -4,6 +4,7 @@ use std::process::Command;
 use crate::latex::parser::{LatexDoc, lint_latex, parse_document};
 use crate::models::{DiagnosticItem, DiagnosticSeverity, TexEngine};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompileStatus {
     CompiledLivePreview,
@@ -14,6 +15,7 @@ pub enum CompileStatus {
 
 #[derive(Debug, Clone)]
 pub struct CompileResult {
+    #[allow(dead_code)]
     pub status: CompileStatus,
     pub engine_label: String,
     pub diagnostics: Vec<DiagnosticItem>,
