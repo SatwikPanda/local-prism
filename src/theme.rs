@@ -1,7 +1,38 @@
+use std::sync::OnceLock;
+
 use gpui::{BoxShadow, Hsla, Pixels, point, px, rgb, rgba};
 
+pub const FONT_UI_DEFAULT: &str = "DM Sans";
 pub const FONT_MONO: &str = "Consolas";
 pub const FONT_SERIF: &str = "Georgia";
+
+static UI_FONT_FAMILY: OnceLock<String> = OnceLock::new();
+
+pub fn resolve_ui_font_family(available_fonts: &[String]) -> String {
+    for candidate in ["DM Sans", "DM Sans 14pt", "DM Sans 9pt"] {
+        if let Some(found) = available_fonts.iter().find(|name| name.as_str() == candidate) {
+            return found.clone();
+        }
+    }
+    if let Some(found) = available_fonts
+        .iter()
+        .find(|name| name.to_ascii_lowercase().starts_with("dm sans"))
+    {
+        return found.clone();
+    }
+    FONT_UI_DEFAULT.to_string()
+}
+
+pub fn init_ui_font_family(available_fonts: &[String]) {
+    let _ = UI_FONT_FAMILY.set(resolve_ui_font_family(available_fonts));
+}
+
+pub fn ui_font_family() -> &'static str {
+    UI_FONT_FAMILY
+        .get()
+        .map(String::as_str)
+        .unwrap_or(FONT_UI_DEFAULT)
+}
 
 // Neutral palette (from live https://prism.openai.com/)
 pub const N50: u32 = 0xffffff;
@@ -123,4 +154,30 @@ pub fn paper_shadow() -> Vec<BoxShadow> {
 
 pub fn radius_pill() -> Pixels {
     px(9999.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_ui_font_family_prefers_dm_sans_variants() {
+        assert_eq!(
+            resolve_ui_font_family(&["Arial".into(), "DM Sans".into(), "DM Sans 9pt".into()]),
+            "DM Sans"
+        );
+        assert_eq!(
+            resolve_ui_font_family(&["Segoe UI".into(), "DM Sans 9pt".into(), "DM Sans 14pt".into()]),
+            "DM Sans 14pt"
+        );
+        assert_eq!(
+            resolve_ui_font_family(&["Segoe UI".into(), "DM Sans 9pt".into()]),
+            "DM Sans 9pt"
+        );
+        assert_eq!(
+            resolve_ui_font_family(&["Segoe UI".into(), "DM Sans Optical".into()]),
+            "DM Sans Optical"
+        );
+        assert_eq!(resolve_ui_font_family(&[]), "DM Sans");
+    }
 }

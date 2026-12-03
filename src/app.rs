@@ -28,7 +28,7 @@ use crate::models::{
 use crate::storage::LocalStorage;
 use crate::theme::{
     BG_ACTIVE, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N900, TEXT_PRIMARY,
-    TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill,
+    TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill, ui_font_family,
 };
 use crate::views::dashboard::{render_dashboard, render_dashboard_overlays};
 use crate::views::workspace::{render_workspace, render_workspace_overlays, zoom_step};
@@ -1393,6 +1393,7 @@ impl Render for PrismApp {
         };
 
         div()
+            .font_family(ui_font_family())
             .relative()
             .size_full()
             .bg(color(BG_APP))

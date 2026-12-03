@@ -22,6 +22,12 @@ fn main() {
     Application::new()
         .with_assets(PrismAssets)
         .run(|cx: &mut App| {
+            if let Err(err) = cx.text_system().add_fonts(PrismAssets::embedded_fonts()) {
+                eprintln!("failed to load bundled fonts: {err:#}");
+            }
+            let available_fonts = cx.text_system().all_font_names();
+            crate::theme::init_ui_font_family(&available_fonts);
+
             bind_app_keys(cx);
             bind_text_input_keys(cx);
             bind_code_editor_keys(cx);

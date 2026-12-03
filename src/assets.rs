@@ -9,9 +9,21 @@ macro_rules! include_icon {
     };
 }
 
+const DM_SANS_REGULAR_TTF: &[u8] =
+    include_bytes!("../assets/fonts/DMSans-VariableFont_opsz,wght.ttf");
+const DM_SANS_ITALIC_TTF: &[u8] =
+    include_bytes!("../assets/fonts/DMSans-Italic-VariableFont_opsz,wght.ttf");
+
 pub struct PrismAssets;
 
 impl PrismAssets {
+    pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
+        vec![
+            Cow::Borrowed(DM_SANS_REGULAR_TTF),
+            Cow::Borrowed(DM_SANS_ITALIC_TTF),
+        ]
+    }
+
     fn get_bytes(path: &str) -> Option<&'static [u8]> {
         match path {
             "icons/prism_logo.svg" => Some(include_icon!("prism_logo")),
@@ -56,6 +68,8 @@ impl PrismAssets {
             "icons/fullscreen_enter.svg" => Some(include_icon!("fullscreen_enter")),
             "icons/fullscreen_exit.svg" => Some(include_icon!("fullscreen_exit")),
             "icons/page_layout.svg" => Some(include_icon!("page_layout")),
+            "fonts/DMSans-VariableFont_opsz,wght.ttf" => Some(DM_SANS_REGULAR_TTF),
+            "fonts/DMSans-Italic-VariableFont_opsz,wght.ttf" => Some(DM_SANS_ITALIC_TTF),
             _ => None,
         }
     }
@@ -112,6 +126,11 @@ impl AssetSource for PrismAssets {
                 "fullscreen_exit.svg".into(),
                 "page_layout.svg".into(),
             ])
+        } else if path == "fonts" || path == "fonts/" {
+            Ok(vec![
+                "DMSans-VariableFont_opsz,wght.ttf".into(),
+                "DMSans-Italic-VariableFont_opsz,wght.ttf".into(),
+            ])
         } else {
             Ok(Vec::new())
         }
@@ -125,4 +144,31 @@ pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_dm_sans_fonts_are_valid_ttf_binaries() {
+        let fonts = PrismAssets::embedded_fonts();
+        assert_eq!(fonts.len(), 2);
+        for bytes in &fonts {
+            assert!(bytes.len() > 100_000);
+            assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00]);
+        }
+
+        let assets = PrismAssets;
+        let regular = assets
+            .load("fonts/DMSans-VariableFont_opsz,wght.ttf")
+            .unwrap()
+            .expect("regular DM Sans font asset should load");
+        let italic = assets
+            .load("fonts/DMSans-Italic-VariableFont_opsz,wght.ttf")
+            .unwrap()
+            .expect("italic DM Sans font asset should load");
+        assert_eq!(regular.as_ref(), DM_SANS_REGULAR_TTF);
+        assert_eq!(italic.as_ref(), DM_SANS_ITALIC_TTF);
+    }
 }

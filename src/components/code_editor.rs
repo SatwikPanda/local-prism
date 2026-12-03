@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::latex::highlight::highlight_latex_line;
 use crate::theme::{
     BG_CODE, FONT_MONO, N450, TEXT_EDITOR_HINT, TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha,
+    ui_font_family,
 };
 
 actions!(
@@ -142,7 +143,7 @@ impl LatexCodeEditor {
             font_size: 13.5,
             gutter_width: 48.0,
             mono_font: font(FONT_MONO),
-            ui_font: font("Segoe UI"),
+            ui_font: font(ui_font_family()),
             last_bounds: None,
             last_shaped_lines: Vec::new(),
             shaped_code_cache: HashMap::new(),
