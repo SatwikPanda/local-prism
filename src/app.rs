@@ -1,0 +1,1257 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use chrono::Utc;
+use gpui::{
+    App, Context, Div, Entity, Focusable, FontWeight, KeyBinding, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Subscription, Window, actions, div, prelude::*, px,
+};
+use uuid::Uuid;
+
+use crate::components::ai_dock::make_placeholder_ai_reply;
+use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
+use crate::components::text_input::{TextInput, TextInputEvent};
+use crate::latex::compiler::{CompileResult, compile_project};
+use crate::latex::parser::{compute_stats, parse_outline};
+use crate::models::{
+    ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem, DiagnosticItem, DocumentStats,
+    OpenTab, OutlineEntry, ProjectData, ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab,
+    ViewMode, ZoomLevel, is_image_file,
+};
+use crate::storage::LocalStorage;
+use crate::theme::{
+    BG_ACTIVE, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N900, TEXT_PRIMARY,
+    TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill,
+};
+use crate::views::dashboard::{render_dashboard, render_dashboard_overlays};
+use crate::views::workspace::{render_workspace, render_workspace_overlays, zoom_step};
+
+actions!(
+    prism_app,
+    [
+        AppCloseOverlay,
+        AppSave,
+        AppFocusAiDock,
+        AppZoomFit,
+        AppZoomIn,
+        AppZoomOut,
+        AppToggleFullscreenPreview,
+    ]
+);
+
+pub fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", AppCloseOverlay, None),
+        KeyBinding::new("ctrl-s", AppSave, None),
+        KeyBinding::new("cmd-s", AppSave, None),
+        KeyBinding::new("ctrl-k", AppFocusAiDock, None),
+        KeyBinding::new("cmd-k", AppFocusAiDock, None),
+        KeyBinding::new("ctrl-0", AppZoomFit, None),
+        KeyBinding::new("ctrl-=", AppZoomIn, None),
+        KeyBinding::new("ctrl--", AppZoomOut, None),
+        KeyBinding::new("f11", AppToggleFullscreenPreview, None),
+    ]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveMenu {
+    DashboardNew,
+    DashboardImport,
+    ProjectRow(String),
+    ProjectMenu,
+    CompileOptions,
+    ZoomOptions,
+    PreviewMoreOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    RenameProject(String),
+    ImportFolder,
+    ImportTexFile,
+    ExportProject(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitterKind {
+    Left,
+    Right,
+}
+
+pub enum AppScreen {
+    Dashboard,
+    Workspace(Box<WorkspaceState>),
+}
+
+pub struct WorkspaceState {
+    pub project: ProjectData,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub right_pane_width: f32,
+    pub sidebar_tab: SidebarTab,
+    pub outline_open: bool,
+    pub open_tabs: Vec<OpenTab>,
+    pub active_tab: usize,
+    pub file_buffers: BTreeMap<String, String>,
+    pub editor: Entity<LatexCodeEditor>,
+    pub file_search_open: bool,
+    pub file_search_input: Entity<TextInput>,
+    pub new_file_open: bool,
+    pub new_file_input: Entity<TextInput>,
+    pub outline: Vec<OutlineEntry>,
+    pub stats: DocumentStats,
+    pub compile_result: CompileResult,
+    pub realtime_compile: bool,
+    pub tools_open: bool,
+    pub tools_tab: ToolsTab,
+    pub zoom: ZoomLevel,
+    pub rotation_deg: i32,
+    pub current_page: usize,
+    pub highlighted_heading: Option<String>,
+    pub preview_fullscreen: bool,
+    pub show_welcome_dock: bool,
+    pub dock_input: Entity<TextInput>,
+    pub chat_tab_input: Entity<TextInput>,
+    pub comment_filter: CommentFilter,
+    pub comment_search_input: Entity<TextInput>,
+    pub comment_draft_input: Entity<TextInput>,
+    pub dragging_splitter: Option<SplitterKind>,
+    pub _subscriptions: Vec<Subscription>,
+}
+
+pub struct PrismApp {
+    pub storage: LocalStorage,
+    pub projects: Vec<ProjectSummary>,
+    pub screen: AppScreen,
+    pub dashboard_view: ViewMode,
+    pub sort_field: SortField,
+    pub sort_asc: bool,
+    pub dashboard_sidebar_open: bool,
+    pub search_input: Entity<TextInput>,
+    pub open_menu: Option<ActiveMenu>,
+    pub modal: Option<ActiveModal>,
+    pub modal_input: Entity<TextInput>,
+    pub toast: Option<String>,
+    _app_subscriptions: Vec<Subscription>,
+}
+
+impl PrismApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let storage = LocalStorage::open_default().expect("failed to initialize local storage");
+        let projects = storage
+            .load_or_seed_projects()
+            .expect("failed to load or seed projects");
+
+        let search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(13.5));
+        let modal_input = cx.new(|cx| TextInput::new(cx, "Enter value...").with_font_size(14.0));
+
+        let sub_search = cx.subscribe(&search_input, |_, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_modal = cx.subscribe(&modal_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Submit(_) => this.confirm_modal(cx),
+            TextInputEvent::Cancel => {
+                this.modal = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+
+        Self {
+            storage,
+            projects,
+            screen: AppScreen::Dashboard,
+            dashboard_view: ViewMode::List,
+            sort_field: SortField::Created,
+            sort_asc: false,
+            dashboard_sidebar_open: true,
+            search_input,
+            open_menu: None,
+            modal: None,
+            modal_input,
+            toast: None,
+            _app_subscriptions: vec![sub_search, sub_modal],
+        }
+    }
+
+    pub fn refresh_projects(&mut self) {
+        if let Ok(list) = self.storage.load_index() {
+            self.projects = list;
+        }
+    }
+
+    pub fn toggle_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        if self.open_menu.as_ref() == Some(&menu) {
+            self.open_menu = None;
+        } else {
+            self.open_menu = Some(menu);
+        }
+        cx.notify();
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(msg.into());
+        cx.notify();
+    }
+
+    pub fn open_modal(
+        &mut self,
+        modal: ActiveModal,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        let initial = initial.to_string();
+        self.modal_input.update(cx, |ti, cx| ti.set_text(initial, cx));
+        window.focus(&self.modal_input.focus_handle(cx));
+        self.modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pid = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.id.clone(),
+            AppScreen::Dashboard => return,
+        };
+        let default_dir = dirs::download_dir()
+            .or_else(dirs::desktop_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .to_string_lossy()
+            .to_string();
+        self.open_modal(ActiveModal::ExportProject(pid), &default_dir, window, cx);
+    }
+
+    pub fn confirm_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        let val = self.modal_input.read(cx).text().trim().to_string();
+        match modal {
+            ActiveModal::RenameProject(pid) => {
+                if let Err(e) = self.storage.rename_project(&pid, &val) {
+                    self.show_toast(format!("Rename failed: {e}"), cx);
+                } else {
+                    self.refresh_projects();
+                    if let AppScreen::Workspace(w) = &mut self.screen
+                        && w.project.summary.id == pid
+                    {
+                        w.project.summary.name = val;
+                    }
+                    self.show_toast("Project renamed", cx);
+                }
+            }
+            ActiveModal::ImportFolder => {
+                if val.is_empty() {
+                    return;
+                }
+                match self.storage.import_folder(&PathBuf::from(&val)) {
+                    Ok(data) => {
+                        self.refresh_projects();
+                        self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                    }
+                    Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
+                }
+            }
+            ActiveModal::ImportTexFile => {
+                if val.is_empty() {
+                    return;
+                }
+                match self.storage.import_tex_file(&PathBuf::from(&val)) {
+                    Ok(data) => {
+                        self.refresh_projects();
+                        self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                    }
+                    Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
+                }
+            }
+            ActiveModal::ExportProject(pid) => {
+                if val.is_empty() {
+                    return;
+                }
+                match self.storage.export_project_to_dir(&pid, &PathBuf::from(&val)) {
+                    Ok(out) => self.show_toast(format!("Exported to {}", out.display()), cx),
+                    Err(e) => self.show_toast(format!("Export failed: {e}"), cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn create_and_open_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.projects.len() + 1;
+        match self.storage.create_blank_project(&format!("Untitled {idx}")) {
+            Ok(data) => {
+                self.refresh_projects();
+                self.open_project(&data.summary.id, window, cx);
+            }
+            Err(e) => self.show_toast(format!("Failed to create project: {e}"), cx),
+        }
+    }
+
+    pub fn create_and_open_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = if self.projects.iter().any(|p| p.name == "New Project") {
+            format!("Example Project {}", self.projects.len() + 1)
+        } else {
+            "New Project".to_string()
+        };
+        match self.storage.create_example_project(&name) {
+            Ok(data) => {
+                self.refresh_projects();
+                self.open_project(&data.summary.id, window, cx);
+            }
+            Err(e) => self.show_toast(format!("Failed to create example: {e}"), cx),
+        }
+    }
+
+    pub fn duplicate_project(&mut self, pid: &str, cx: &mut Context<Self>) {
+        match self.storage.duplicate_project(pid) {
+            Ok(data) => {
+                self.refresh_projects();
+                self.show_toast(format!("Duplicated as \"{}\"", data.summary.name), cx);
+            }
+            Err(e) => self.show_toast(format!("Duplicate failed: {e}"), cx),
+        }
+    }
+
+    pub fn duplicate_current_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pid = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.id.clone(),
+            _ => return,
+        };
+        match self.storage.duplicate_project(&pid) {
+            Ok(data) => {
+                self.refresh_projects();
+                self.open_project(&data.summary.id, window, cx);
+                self.show_toast(format!("Opened duplicate \"{}\"", data.summary.name), cx);
+            }
+            Err(e) => self.show_toast(format!("Duplicate failed: {e}"), cx),
+        }
+    }
+
+    pub fn delete_project(&mut self, pid: &str, cx: &mut Context<Self>) {
+        let was_open = matches!(&self.screen, AppScreen::Workspace(w) if w.project.summary.id == pid);
+        if let Err(e) = self.storage.delete_project(pid) {
+            self.show_toast(format!("Delete failed: {e}"), cx);
+            return;
+        }
+        self.refresh_projects();
+        if was_open {
+            self.screen = AppScreen::Dashboard;
+        }
+        self.show_toast("Project deleted", cx);
+    }
+
+    pub fn go_to_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        self.open_menu = None;
+        self.refresh_projects();
+        self.screen = AppScreen::Dashboard;
+        cx.notify();
+    }
+
+    pub fn open_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(project) = self.storage.load_project(project_id) else {
+            self.show_toast("Could not load project", cx);
+            return;
+        };
+
+        let mut file_buffers = BTreeMap::new();
+        for f in &project.files {
+            if !is_image_file(f)
+                && let Ok(txt) = self.storage.load_file_text(project_id, f)
+            {
+                file_buffers.insert(f.clone(), txt);
+            }
+        }
+
+        let main_file = if project.files.contains(&project.summary.active_main_file) {
+            project.summary.active_main_file.clone()
+        } else {
+            project
+                .files
+                .iter()
+                .find(|f| !is_image_file(f))
+                .cloned()
+                .unwrap_or_else(|| "main.tex".to_string())
+        };
+
+        let main_text = file_buffers.get(&main_file).cloned().unwrap_or_default();
+        let outline = parse_outline(&main_text);
+        let stats = compute_stats(&main_text);
+        let compile_result = compile_project(
+            &self.storage.project_dir(project_id),
+            &main_file,
+            &main_text,
+            &project.files,
+            project.summary.tex_engine,
+            false,
+        );
+
+        let editor = cx.new(|cx| LatexCodeEditor::new(cx, &main_text));
+        let file_search_input = cx.new(|cx| TextInput::new(cx, "Filter files...").with_font_size(12.5));
+        let new_file_input =
+            cx.new(|cx| TextInput::new(cx, "filename.tex (Enter)").with_font_size(12.5));
+        let dock_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
+        let chat_tab_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
+        let comment_search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(12.5));
+        let comment_draft_input = cx.new(|cx| {
+            TextInput::new(cx, "Add a comment on current line (Enter)...").with_font_size(12.5)
+        });
+
+        let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| {
+            if let CodeEditorEvent::Changed(new_text) = ev {
+                this.on_editor_text_changed(new_text.clone(), cx);
+            }
+        });
+        let sub_fs = cx.subscribe(&file_search_input, |_, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_nf = cx.subscribe(&new_file_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Submit(name) => this.create_workspace_file(name.clone(), cx),
+            TextInputEvent::Cancel => {
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    w.new_file_open = false;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        let sub_dock = cx.subscribe(&dock_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submit(prompt) = ev
+                && !prompt.trim().is_empty()
+            {
+                let p = prompt.clone();
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    w.dock_input.update(cx, |ti, cx| ti.clear(cx));
+                }
+                this.create_chat_with_prompt(&p, cx);
+            }
+        });
+        let sub_chat = cx.subscribe(&chat_tab_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submit(_) = ev
+                && let AppScreen::Workspace(w) = &this.screen
+                && let Some(OpenTab::Chat(cid)) = w.open_tabs.get(w.active_tab).cloned()
+            {
+                this.submit_active_chat_tab(&cid, cx);
+            }
+        });
+        let sub_cs = cx.subscribe(&comment_search_input, |_, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_cd = cx.subscribe(&comment_draft_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submit(_) = ev {
+                this.add_workspace_comment(cx);
+            }
+        });
+
+        let focus_ed = editor.focus_handle(cx);
+        self.open_menu = None;
+        self.screen = AppScreen::Workspace(Box::new(WorkspaceState {
+            project,
+            sidebar_open: true,
+            sidebar_width: 280.0,
+            right_pane_width: 410.0,
+            sidebar_tab: SidebarTab::Files,
+            outline_open: true,
+            open_tabs: vec![OpenTab::File(main_file)],
+            active_tab: 0,
+            file_buffers,
+            editor,
+            file_search_open: false,
+            file_search_input,
+            new_file_open: false,
+            new_file_input,
+            outline,
+            stats,
+            compile_result,
+            realtime_compile: true,
+            tools_open: false,
+            tools_tab: ToolsTab::ProjectInfo,
+            zoom: ZoomLevel::Fit,
+            rotation_deg: 0,
+            current_page: 1,
+            highlighted_heading: None,
+            preview_fullscreen: false,
+            show_welcome_dock: true,
+            dock_input,
+            chat_tab_input,
+            comment_filter: CommentFilter::All,
+            comment_search_input,
+            comment_draft_input,
+            dragging_splitter: None,
+            _subscriptions: vec![sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd],
+        }));
+
+        window.focus(&focus_ed);
+        cx.notify();
+    }
+
+    fn on_editor_text_changed(&mut self, new_text: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let active_file = match w.open_tabs.get(w.active_tab) {
+            Some(OpenTab::File(f)) => f.clone(),
+            _ => return,
+        };
+        w.file_buffers.insert(active_file.clone(), new_text.clone());
+        let _ = self
+            .storage
+            .save_file_text(&w.project.summary.id, &active_file, &new_text);
+
+        if active_file == w.project.summary.active_main_file || active_file.ends_with(".tex") {
+            w.outline = parse_outline(&new_text);
+            w.stats = compute_stats(&new_text);
+            if w.realtime_compile {
+                w.compile_result = compile_project(
+                    &self.storage.project_dir(&w.project.summary.id),
+                    &active_file,
+                    &new_text,
+                    &w.project.files,
+                    w.project.summary.tex_engine,
+                    false,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_active_buffer(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab).cloned()
+            && !is_image_file(&f)
+        {
+            let text = w.editor.read(cx).text().to_string();
+            w.file_buffers.insert(f.clone(), text.clone());
+            let _ = self
+                .storage
+                .save_file_text(&w.project.summary.id, &f, &text);
+        }
+    }
+
+    pub fn open_file_tab(&mut self, file_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if let Some(idx) = w
+            .open_tabs
+            .iter()
+            .position(|t| matches!(t, OpenTab::File(f) if f == file_name))
+        {
+            w.active_tab = idx;
+        } else {
+            w.open_tabs.push(OpenTab::File(file_name.to_string()));
+            w.active_tab = w.open_tabs.len() - 1;
+        }
+
+        if !is_image_file(file_name) {
+            let text = w
+                .file_buffers
+                .get(file_name)
+                .cloned()
+                .or_else(|| {
+                    self.storage
+                        .load_file_text(&w.project.summary.id, file_name)
+                        .ok()
+                })
+                .unwrap_or_default();
+            w.file_buffers.insert(file_name.to_string(), text.clone());
+            w.editor.update(cx, |ed, cx| ed.set_text(&text, cx));
+            w.outline = parse_outline(&text);
+            w.stats = compute_stats(&text);
+            window.focus(&w.editor.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn activate_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if idx >= w.open_tabs.len() {
+            return;
+        }
+        w.active_tab = idx;
+        match w.open_tabs[idx].clone() {
+            OpenTab::File(fname) => {
+                if !is_image_file(&fname) {
+                    let text = w.file_buffers.get(&fname).cloned().unwrap_or_default();
+                    w.editor.update(cx, |ed, cx| ed.set_text(&text, cx));
+                    w.outline = parse_outline(&text);
+                    w.stats = compute_stats(&text);
+                    window.focus(&w.editor.focus_handle(cx));
+                }
+            }
+            OpenTab::Chat(_) => {
+                window.focus(&w.chat_tab_input.focus_handle(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if w.open_tabs.len() <= 1 || idx >= w.open_tabs.len() {
+            return;
+        }
+        w.open_tabs.remove(idx);
+        if w.active_tab >= w.open_tabs.len() {
+            w.active_tab = w.open_tabs.len() - 1;
+        }
+        let active = w.active_tab;
+        self.activate_tab(active, window, cx);
+    }
+
+    pub fn open_new_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let thread = ChatThread {
+            id: Uuid::new_v4().to_string(),
+            title: "New chat".to_string(),
+            created_at: Utc::now(),
+            messages: Vec::new(),
+        };
+        let tid = thread.id.clone();
+        w.project.meta.chats.insert(0, thread);
+        let _ = self
+            .storage
+            .save_project_meta(&w.project.summary.id, &w.project.meta);
+        w.open_tabs.push(OpenTab::Chat(tid));
+        w.active_tab = w.open_tabs.len() - 1;
+        window.focus(&w.chat_tab_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    pub fn open_existing_chat_tab(
+        &mut self,
+        chat_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if let Some(idx) = w
+            .open_tabs
+            .iter()
+            .position(|t| matches!(t, OpenTab::Chat(id) if id == chat_id))
+        {
+            w.active_tab = idx;
+        } else {
+            w.open_tabs.push(OpenTab::Chat(chat_id.to_string()));
+            w.active_tab = w.open_tabs.len() - 1;
+        }
+        window.focus(&w.chat_tab_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    pub fn submit_dock_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match &self.screen {
+            AppScreen::Workspace(w) => w.dock_input.read(cx).text().trim().to_string(),
+            _ => return,
+        };
+        if prompt.is_empty() {
+            return;
+        }
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.dock_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        self.create_chat_with_prompt(&prompt, cx);
+        if let AppScreen::Workspace(w) = &self.screen {
+            window.focus(&w.chat_tab_input.focus_handle(cx));
+        }
+    }
+
+    fn create_chat_with_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let short_title: String = prompt.chars().take(24).collect();
+        let thread = ChatThread {
+            id: Uuid::new_v4().to_string(),
+            title: if short_title.is_empty() {
+                "New chat".to_string()
+            } else {
+                short_title
+            },
+            created_at: Utc::now(),
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: prompt.to_string(),
+                    timestamp: Utc::now(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: make_placeholder_ai_reply(prompt),
+                    timestamp: Utc::now(),
+                },
+            ],
+        };
+        let tid = thread.id.clone();
+        w.project.meta.chats.insert(0, thread);
+        let _ = self
+            .storage
+            .save_project_meta(&w.project.summary.id, &w.project.meta);
+        w.open_tabs.push(OpenTab::Chat(tid));
+        w.active_tab = w.open_tabs.len() - 1;
+        cx.notify();
+    }
+
+    pub fn submit_active_chat_tab(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let prompt = match &self.screen {
+            AppScreen::Workspace(w) => w.chat_tab_input.read(cx).text().trim().to_string(),
+            _ => return,
+        };
+        if prompt.is_empty() {
+            return;
+        }
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.chat_tab_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        self.send_chat_message(chat_id, &prompt, cx);
+    }
+
+    pub fn send_chat_message(&mut self, chat_id: &str, prompt: &str, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id) {
+            if thread.messages.is_empty() {
+                let short: String = prompt.chars().take(24).collect();
+                if !short.is_empty() {
+                    thread.title = short;
+                }
+            }
+            thread.messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: prompt.to_string(),
+                timestamp: Utc::now(),
+            });
+            thread.messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: make_placeholder_ai_reply(prompt),
+                timestamp: Utc::now(),
+            });
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
+        }
+        cx.notify();
+    }
+
+    pub fn create_workspace_file(&mut self, name: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            w.new_file_open = false;
+            cx.notify();
+            return;
+        }
+        match self.storage.create_file(&w.project.summary.id, &trimmed) {
+            Ok(()) => {
+                if let Ok(reloaded) = self.storage.load_project(&w.project.summary.id) {
+                    w.project.files = reloaded.files;
+                }
+                w.new_file_open = false;
+                w.new_file_input.update(cx, |ti, cx| ti.clear(cx));
+                self.show_toast(format!("Created {trimmed}"), cx);
+            }
+            Err(e) => self.show_toast(format!("Create file failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn jump_editor_to_line(
+        &mut self,
+        line_1based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let main_file = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.active_main_file.clone(),
+            _ => return,
+        };
+        self.open_file_tab(&main_file, window, cx);
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.editor.update(cx, |ed, cx| ed.jump_to_line(line_1based, cx));
+            window.focus(&w.editor.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn run_compile(&mut self, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let main = w.project.summary.active_main_file.clone();
+        let source = w.file_buffers.get(&main).cloned().unwrap_or_default();
+        w.compile_result = compile_project(
+            &self.storage.project_dir(&w.project.summary.id),
+            &main,
+            &source,
+            &w.project.files,
+            w.project.summary.tex_engine,
+            true,
+        );
+        let label = w.compile_result.engine_label.clone();
+        self.show_toast(format!("Compiled with {label}"), cx);
+    }
+
+    pub fn set_engine(&mut self, engine: TexEngine, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.project.summary.tex_engine = engine;
+            let _ = self.storage.save_project_summary(&w.project.summary);
+        }
+        self.run_compile(cx);
+    }
+
+    pub fn create_workspace_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        match self
+            .storage
+            .create_snapshot(&w.project.summary.id, "Edited workspace")
+        {
+            Ok(meta) => {
+                w.project.meta = meta;
+                self.show_toast("Version snapshot saved", cx);
+            }
+            Err(e) => self.show_toast(format!("Snapshot failed: {e}"), cx),
+        }
+    }
+
+    pub fn restore_workspace_snapshot(
+        &mut self,
+        version_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.id.clone(),
+            _ => return,
+        };
+        if let Err(e) = self.storage.restore_snapshot(&pid, version_id) {
+            self.show_toast(format!("Restore failed: {e}"), cx);
+            return;
+        }
+        self.open_project(&pid, window, cx);
+        self.show_toast("Restored version snapshot", cx);
+    }
+
+    pub fn add_workspace_comment(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let body = w.comment_draft_input.read(cx).text().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let line = w.editor.read(cx).current_line_1based();
+        let file = match w.open_tabs.get(w.active_tab) {
+            Some(OpenTab::File(f)) => f.clone(),
+            _ => w.project.summary.active_main_file.clone(),
+        };
+        w.project.meta.comments.insert(
+            0,
+            CommentItem {
+                id: Uuid::new_v4().to_string(),
+                file,
+                line,
+                author: "You".to_string(),
+                body,
+                resolved: false,
+                created_at: Utc::now(),
+            },
+        );
+        w.comment_draft_input.update(cx, |ti, cx| ti.clear(cx));
+        let _ = self
+            .storage
+            .save_project_meta(&w.project.summary.id, &w.project.meta);
+        cx.notify();
+    }
+
+    pub fn toggle_comment_resolved(&mut self, cid: &str, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if let Some(c) = w.project.meta.comments.iter_mut().find(|c| c.id == cid) {
+            c.resolved = !c.resolved;
+        }
+        let _ = self
+            .storage
+            .save_project_meta(&w.project.summary.id, &w.project.meta);
+        cx.notify();
+    }
+
+    pub fn sync_editor_to_pdf(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let cur_line = w.editor.read(cx).current_line_1based();
+        let heading = w
+            .outline
+            .iter()
+            .rfind(|e| e.line <= cur_line)
+            .or_else(|| w.outline.first())
+            .map(|e| e.title.clone());
+        w.highlighted_heading = heading.clone();
+        if let Some(h) = heading {
+            self.show_toast(format!("Synced preview to {h}"), cx);
+        }
+    }
+
+    pub fn trigger_ai_fix_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = match &self.screen {
+            AppScreen::Workspace(w) => {
+                if w.compile_result.diagnostics.is_empty() {
+                    "Check my LaTeX document for any formatting issues.".to_string()
+                } else {
+                    let list: Vec<String> = w
+                        .compile_result
+                        .diagnostics
+                        .iter()
+                        .map(|d| format!("- {}:{} — {}", d.file, d.line, d.message))
+                        .collect();
+                    format!("Fix all warnings and errors:\n{}", list.join("\n"))
+                }
+            }
+            _ => return,
+        };
+        self.create_chat_with_prompt(&summary, cx);
+        if let AppScreen::Workspace(w) = &self.screen {
+            window.focus(&w.chat_tab_input.focus_handle(cx));
+        }
+    }
+
+    pub fn trigger_ai_fix_one(
+        &mut self,
+        diag: &DiagnosticItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = format!("Fix {} at {}:{}: {}", "issue", diag.file, diag.line, diag.message);
+        self.create_chat_with_prompt(&prompt, cx);
+        if let AppScreen::Workspace(w) = &self.screen {
+            window.focus(&w.chat_tab_input.focus_handle(cx));
+        }
+    }
+
+    fn on_close_overlay(&mut self, _: &AppCloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.modal = None;
+        self.toast = None;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.preview_fullscreen = false;
+        }
+        cx.notify();
+    }
+
+    fn on_save_shortcut(&mut self, _: &AppSave, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_active_buffer(cx);
+        if matches!(self.screen, AppScreen::Workspace(_)) {
+            self.run_compile(cx);
+        }
+    }
+
+    fn on_focus_ai_dock(&mut self, _: &AppFocusAiDock, window: &mut Window, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &self.screen {
+            window.focus(&w.dock_input.focus_handle(cx));
+        }
+    }
+
+    fn on_zoom_fit(&mut self, _: &AppZoomFit, _: &mut Window, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.zoom = ZoomLevel::Fit;
+            cx.notify();
+        }
+    }
+
+    fn on_zoom_in(&mut self, _: &AppZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.zoom = zoom_step(w.zoom, true);
+            cx.notify();
+        }
+    }
+
+    fn on_zoom_out(&mut self, _: &AppZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.zoom = zoom_step(w.zoom, false);
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_fullscreen(
+        &mut self,
+        _: &AppToggleFullscreenPreview,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.preview_fullscreen = !w.preview_fullscreen;
+            cx.notify();
+        }
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let Some(splitter) = w.dragging_splitter else {
+            return;
+        };
+        let win_w = f32::from(window.bounds().size.width).max(900.0);
+        let mx = f32::from(event.position.x);
+        match splitter {
+            SplitterKind::Left => {
+                w.sidebar_width = (mx - 10.0).clamp(200.0, 420.0);
+            }
+            SplitterKind::Right => {
+                w.right_pane_width = (win_w - mx - 10.0).clamp(300.0, 720.0);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.dragging_splitter = None;
+        }
+    }
+}
+
+impl Render for PrismApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main_view = match &self.screen {
+            AppScreen::Dashboard => render_dashboard(self, cx),
+            AppScreen::Workspace(ws) => render_workspace(self, ws, cx),
+        };
+
+        let overlay = match &self.screen {
+            AppScreen::Dashboard => render_dashboard_overlays(self, cx),
+            AppScreen::Workspace(ws) => render_workspace_overlays(self, ws, cx),
+        };
+
+        let modal_el = render_modal(self, cx);
+        let toast_text = self.toast.clone();
+
+        div()
+            .relative()
+            .size_full()
+            .bg(color(BG_APP))
+            .on_action(cx.listener(Self::on_close_overlay))
+            .on_action(cx.listener(Self::on_save_shortcut))
+            .on_action(cx.listener(Self::on_focus_ai_dock))
+            .on_action(cx.listener(Self::on_zoom_fit))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_toggle_fullscreen))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.open_menu.is_some() {
+                        this.open_menu = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(main_view)
+            .when_some(overlay, |d, ov| d.child(ov))
+            .when_some(modal_el, |d, m| d.child(m))
+            .when_some(toast_text, |d, msg| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.0))
+                        .right(px(18.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(color(BG_PANEL))
+                        .border_1()
+                        .border_color(color(BORDER_INPUT))
+                        .shadow(menu_shadow())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-toast")
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toast = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .text_size(px(12.0))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child("×"),
+                        ),
+                )
+            })
+    }
+}
+
+fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<Div> {
+    let modal = app.modal.as_ref()?;
+    let (title, hint, confirm_label) = match modal {
+        ActiveModal::RenameProject(_) => ("Rename project", "Enter project name", "Rename"),
+        ActiveModal::ImportFolder => (
+            "Import project folder",
+            "Paste local folder path (e.g. C:\\papers\\my_paper)",
+            "Import",
+        ),
+        ActiveModal::ImportTexFile => (
+            "Import .tex file",
+            "Paste path to .tex file (e.g. C:\\papers\\main.tex)",
+            "Import",
+        ),
+        ActiveModal::ExportProject(_) => (
+            "Export project files",
+            "Paste destination directory path",
+            "Export",
+        ),
+    };
+
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .bg(color_alpha(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(440.0))
+                    .p(px(20.0))
+                    .rounded(px(16.0))
+                    .bg(color(BG_PANEL))
+                    .border_1()
+                    .border_color(color(BORDER_DIVIDER))
+                    .shadow(menu_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child(hint),
+                    )
+                    .child(
+                        div()
+                            .h(px(40.0))
+                            .px(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(color(BG_APP))
+                            .border_1()
+                            .border_color(color(BORDER_INPUT))
+                            .flex()
+                            .items_center()
+                            .child(app.modal_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("modal-cancel")
+                                    .h(px(34.0))
+                                    .px(px(14.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(BG_ACTIVE))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.modal = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .text_size(px(13.0))
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("modal-confirm")
+                                    .h(px(34.0))
+                                    .px(px(16.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(N50))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(N150)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.confirm_modal(cx);
+                                        }),
+                                    )
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(N900))
+                                    .child(confirm_label),
+                            ),
+                    ),
+            ),
+    )
+}

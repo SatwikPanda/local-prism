@@ -1,0 +1,46 @@
+mod app;
+mod assets;
+mod components;
+mod latex;
+mod models;
+mod storage;
+mod theme;
+mod views;
+
+use gpui::{
+    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, prelude::*, px, size,
+};
+
+use crate::app::{PrismApp, bind_app_keys};
+use crate::assets::PrismAssets;
+use crate::components::code_editor::bind_code_editor_keys;
+use crate::components::text_input::bind_text_input_keys;
+
+fn main() {
+    Application::new()
+        .with_assets(PrismAssets)
+        .run(|cx: &mut App| {
+            bind_app_keys(cx);
+            bind_text_input_keys(cx);
+            bind_code_editor_keys(cx);
+
+            let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Prism".into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    window_background: WindowBackgroundAppearance::Opaque,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(PrismApp::new),
+            )
+            .expect("failed to open Prism window");
+
+            cx.activate(true);
+        });
+}

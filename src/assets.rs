@@ -1,0 +1,112 @@
+use std::borrow::Cow;
+
+use anyhow::Result;
+use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, px, svg};
+
+macro_rules! include_icon {
+    ($name:literal) => {
+        include_bytes!(concat!("../assets/icons/", $name, ".svg"))
+    };
+}
+
+pub struct PrismAssets;
+
+impl PrismAssets {
+    fn get_bytes(path: &str) -> Option<&'static [u8]> {
+        match path {
+            "icons/prism_logo.svg" => Some(include_icon!("prism_logo")),
+            "icons/sidebar_toggle.svg" => Some(include_icon!("sidebar_toggle")),
+            "icons/search.svg" => Some(include_icon!("search")),
+            "icons/list_view.svg" => Some(include_icon!("list_view")),
+            "icons/grid_view.svg" => Some(include_icon!("grid_view")),
+            "icons/chevron_down.svg" => Some(include_icon!("chevron_down")),
+            "icons/chevron_up.svg" => Some(include_icon!("chevron_up")),
+            "icons/chevron_left.svg" => Some(include_icon!("chevron_left")),
+            "icons/chevron_right.svg" => Some(include_icon!("chevron_right")),
+            "icons/plus.svg" => Some(include_icon!("plus")),
+            "icons/plus_circle.svg" => Some(include_icon!("plus_circle")),
+            "icons/file_tex.svg" => Some(include_icon!("file_tex")),
+            "icons/file_image.svg" => Some(include_icon!("file_image")),
+            "icons/tools_grid.svg" => Some(include_icon!("tools_grid")),
+            "icons/close.svg" => Some(include_icon!("close")),
+            "icons/check.svg" => Some(include_icon!("check")),
+            "icons/download.svg" => Some(include_icon!("download")),
+            "icons/more_horizontal.svg" => Some(include_icon!("more_horizontal")),
+            "icons/rotate_ccw.svg" => Some(include_icon!("rotate_ccw")),
+            "icons/rotate_cw.svg" => Some(include_icon!("rotate_cw")),
+            "icons/zoom_fit.svg" => Some(include_icon!("zoom_fit")),
+            "icons/sparkles.svg" => Some(include_icon!("sparkles")),
+            "icons/arrow_up.svg" => Some(include_icon!("arrow_up")),
+            "icons/waveform.svg" => Some(include_icon!("waveform")),
+            "icons/warning.svg" => Some(include_icon!("warning")),
+            "icons/error.svg" => Some(include_icon!("error")),
+            "icons/info.svg" => Some(include_icon!("info")),
+            "icons/trash.svg" => Some(include_icon!("trash")),
+            "icons/pencil.svg" => Some(include_icon!("pencil")),
+            "icons/copy.svg" => Some(include_icon!("copy")),
+            "icons/chat_agent.svg" => Some(include_icon!("chat_agent")),
+            "icons/sort.svg" => Some(include_icon!("sort")),
+            "icons/folder.svg" => Some(include_icon!("folder")),
+            "icons/external_link.svg" => Some(include_icon!("external_link")),
+            _ => None,
+        }
+    }
+}
+
+impl AssetSource for PrismAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        Ok(Self::get_bytes(path).map(Cow::Borrowed))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        if path == "icons" || path == "icons/" {
+            Ok(vec![
+                "prism_logo.svg".into(),
+                "sidebar_toggle.svg".into(),
+                "search.svg".into(),
+                "list_view.svg".into(),
+                "grid_view.svg".into(),
+                "chevron_down.svg".into(),
+                "chevron_up.svg".into(),
+                "chevron_left.svg".into(),
+                "chevron_right.svg".into(),
+                "plus.svg".into(),
+                "plus_circle.svg".into(),
+                "file_tex.svg".into(),
+                "file_image.svg".into(),
+                "tools_grid.svg".into(),
+                "close.svg".into(),
+                "check.svg".into(),
+                "download.svg".into(),
+                "more_horizontal.svg".into(),
+                "rotate_ccw.svg".into(),
+                "rotate_cw.svg".into(),
+                "zoom_fit.svg".into(),
+                "sparkles.svg".into(),
+                "arrow_up.svg".into(),
+                "waveform.svg".into(),
+                "warning.svg".into(),
+                "error.svg".into(),
+                "info.svg".into(),
+                "trash.svg".into(),
+                "pencil.svg".into(),
+                "copy.svg".into(),
+                "chat_agent.svg".into(),
+                "sort.svg".into(),
+                "folder.svg".into(),
+                "external_link.svg".into(),
+            ])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Builds a monochrome GPUI SVG icon element with explicit tint color.
+pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+}
