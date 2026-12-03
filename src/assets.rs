@@ -52,6 +52,10 @@ impl PrismAssets {
             "icons/window_maximize.svg" => Some(include_icon!("window_maximize")),
             "icons/window_restore.svg" => Some(include_icon!("window_restore")),
             "icons/window_close.svg" => Some(include_icon!("window_close")),
+            "icons/minus.svg" => Some(include_icon!("minus")),
+            "icons/fullscreen_enter.svg" => Some(include_icon!("fullscreen_enter")),
+            "icons/fullscreen_exit.svg" => Some(include_icon!("fullscreen_exit")),
+            "icons/page_layout.svg" => Some(include_icon!("page_layout")),
             _ => None,
         }
     }
@@ -103,6 +107,10 @@ impl AssetSource for PrismAssets {
                 "window_maximize.svg".into(),
                 "window_restore.svg".into(),
                 "window_close.svg".into(),
+                "minus.svg".into(),
+                "fullscreen_enter.svg".into(),
+                "fullscreen_exit.svg".into(),
+                "page_layout.svg".into(),
             ])
         } else {
             Ok(Vec::new())

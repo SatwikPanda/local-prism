@@ -1,5 +1,6 @@
-use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea, div, prelude::*, px};
 
+use crate::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp};
 use crate::assets::icon;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
@@ -8,18 +9,36 @@ use crate::theme::{
     N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
 };
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
 pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
-    let query = app.search_input.read(cx).text().trim().to_ascii_lowercase();
-    let mut visible_projects: Vec<ProjectSummary> = app
+    let query = app.search_input.read(cx).text().trim();
+    let mut visible_projects: Vec<&ProjectSummary> = app
         .projects
         .iter()
-        .filter(|p| query.is_empty() || p.name.to_ascii_lowercase().contains(&query))
-        .cloned()
+        .filter(|p| contains_ascii_case_insensitive(&p.name, query))
         .collect();
 
     visible_projects.sort_by(|a, b| {
         let ord = match app.sort_field {
-            SortField::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            SortField::Name => cmp_ascii_case_insensitive(&a.name, &b.name),
             SortField::Created => a.created_at.cmp(&b.created_at),
         };
         if app.sort_asc { ord } else { ord.reverse() }
@@ -30,95 +49,102 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         .bg(color(BG_APP))
         .flex()
         .flex_row()
-        .px(px(10.0))
-        .pb(px(10.0))
-        .pt(px(0.0))
+        .p(px(10.0))
         .gap(px(10.0))
         // Left Sidebar
         .when(app.dashboard_sidebar_open, |d| {
-            d.child(
-                div()
-                    .w(px(268.0))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .px(px(6.0))
-                    .py(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.0))
-                            // Top row: Prism logo + collapse button
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(8.0))
-                                    .h(px(36.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .child(icon("prism_logo", 20.0, color(TEXT_PRIMARY)))
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child("Prism"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("dash-collapse-sidebar")
-                                            .size(px(32.0))
-                                            .rounded(px(8.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color(N800)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dashboard_sidebar_open = false;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(icon("sidebar_toggle", 16.0, color(TEXT_SECONDARY))),
-                                    ),
-                            )
-                            // Active "Your Projects" nav pill
-                            .child(
-                                div()
-                                    .h(px(40.0))
-                                    .px(px(14.0))
-                                    .rounded(px(12.0))
-                                    .bg(color(BG_ACTIVE))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Your Projects"),
-                            ),
-                    )
-                    // Subtle local workspace footer (no login required)
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .text_size(px(12.0))
-                            .text_color(color(TEXT_TERTIARY))
-                            .child("Local Workspace"),
-                    ),
-            )
+            let sidebar_div = div()
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .px(px(6.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        // Top row: Prism logo + collapse button
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .h(px(36.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(icon("prism_logo", 20.0, color(TEXT_PRIMARY)))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(color(TEXT_PRIMARY))
+                                                .child("Prism"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .window_control_area(WindowControlArea::Drag),
+                                )
+                                .child(
+                                    div()
+                                        .id("dash-collapse-sidebar")
+                                        .size(px(32.0))
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(N800)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.dashboard_sidebar_open = false;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon("sidebar_toggle", 16.0, color(TEXT_SECONDARY))),
+                                ),
+                        )
+                        // Active "Your Projects" nav pill
+                        .child(
+                            div()
+                                .h(px(40.0))
+                                .px(px(14.0))
+                                .rounded(px(12.0))
+                                .bg(color(BG_ACTIVE))
+                                .flex()
+                                .items_center()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child("Your Projects"),
+                        ),
+                )
+                // Subtle local workspace footer (no login required)
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(color(TEXT_TERTIARY))
+                        .child("Local Workspace"),
+                );
+            d.child(anim::expand_width_fade(
+                "dash-sidebar-anim",
+                200,
+                268.0,
+                sidebar_div,
+            ))
         })
         // Main Dashboard Content Panel
         .child(
@@ -136,7 +162,8 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                 .child(
                     div()
                         .h(px(64.0))
-                        .px(px(22.0))
+                        .pl(px(22.0))
+                        .pr(px(142.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -175,6 +202,12 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .text_color(color(TEXT_PRIMARY))
                                         .child("Your Projects"),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
                         )
                         // Right toolbar controls: Search + List/Grid + Import + + New
                         .child(
@@ -222,6 +255,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
+                                                .active(|s| s.opacity(0.78))
                                                 .when(app.dashboard_view == ViewMode::List, |d| {
                                                     d.bg(color(BG_ACTIVE))
                                                 })
@@ -251,6 +285,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
+                                                .active(|s| s.opacity(0.78))
                                                 .when(app.dashboard_view == ViewMode::Grid, |d| {
                                                     d.bg(color(BG_ACTIVE))
                                                 })
@@ -288,9 +323,11 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .gap(px(6.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(0x323436)))
+                                        .active(|s| s.opacity(0.78))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.toggle_menu(ActiveMenu::DashboardImport, cx);
                                             }),
                                         )
@@ -317,9 +354,11 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .gap(px(6.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(N150)))
+                                        .active(|s| s.opacity(0.78))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.toggle_menu(ActiveMenu::DashboardNew, cx);
                                             }),
                                         )
@@ -336,13 +375,23 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                         ),
                 )
                 // Projects list / grid / empty state
-                .child(render_projects_body(app, &visible_projects, cx)),
+                .child(anim::slide_up_fade(
+                    ("dash-view-anim", app.dashboard_view as usize),
+                    180,
+                    8.0,
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(render_projects_body(app, &visible_projects, cx)),
+                )),
         )
 }
 
 fn render_projects_body(
     app: &PrismApp,
-    projects: &[ProjectSummary],
+    projects: &[&ProjectSummary],
     cx: &mut Context<PrismApp>,
 ) -> gpui::AnyElement {
     if projects.is_empty() {
@@ -647,13 +696,16 @@ fn render_projects_body(
     }
 }
 
-pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<Div> {
+pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement> {
     match app.open_menu.as_ref()? {
-        ActiveMenu::DashboardNew => Some(
+        ActiveMenu::DashboardNew => Some(anim::slide_from_top_abs(
+            "dash-menu-new",
+            150,
+            64.0,
+            8.0,
             div()
                 .absolute()
-                .top(px(54.0))
-                .right(px(22.0))
+                .right(px(142.0))
                 .w(px(210.0))
                 .p(px(6.0))
                 .rounded(px(16.0))
@@ -664,6 +716,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(menu_row("Blank project", "plus", cx.listener(|this, _, w, cx| {
                     this.open_menu = None;
@@ -673,12 +726,15 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                     this.open_menu = None;
                     this.create_and_open_example(w, cx);
                 }))),
-        ),
-        ActiveMenu::DashboardImport => Some(
+        )),
+        ActiveMenu::DashboardImport => Some(anim::slide_from_top_abs(
+            "dash-menu-import",
+            150,
+            64.0,
+            8.0,
             div()
                 .absolute()
-                .top(px(54.0))
-                .right(px(134.0))
+                .right(px(254.0))
                 .w(px(230.0))
                 .p(px(6.0))
                 .rounded(px(16.0))
@@ -689,6 +745,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(menu_row("Import Folder", "folder", cx.listener(|this, _, w, cx| {
                     this.open_modal(ActiveModal::ImportFolder, "", w, cx);
@@ -696,7 +753,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                 .child(menu_row("Import .tex File", "file_tex", cx.listener(|this, _, w, cx| {
                     this.open_modal(ActiveModal::ImportTexFile, "", w, cx);
                 }))),
-        ),
+        )),
         ActiveMenu::ProjectRow(pid) => {
             let pid1 = pid.clone();
             let pid2 = pid.clone();
@@ -708,10 +765,13 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                 .find(|p| p.id == *pid)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            Some(
+            Some(anim::slide_from_top_abs(
+                "dash-menu-row",
+                150,
+                130.0,
+                8.0,
                 div()
                     .absolute()
-                    .top(px(120.0))
                     .right(px(40.0))
                     .w(px(200.0))
                     .p(px(6.0))
@@ -723,6 +783,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(menu_row("Open", "external_link", cx.listener(move |this, _, w, cx| {
                         this.open_menu = None;
@@ -740,7 +801,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                         this.open_menu = None;
                         this.delete_project(&pid4, cx);
                     }))),
-            )
+            ))
         }
         _ => None,
     }

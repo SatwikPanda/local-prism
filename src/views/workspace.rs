@@ -1,13 +1,19 @@
 use std::rc::Rc;
 
-use gpui::{Context, Div, Focusable, FontWeight, MouseButton, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Div, Focusable, FontWeight, MouseButton, WindowControlArea, div, img,
+    prelude::*, px,
+};
 
+use crate::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp, SplitterKind, WorkspaceState};
 use crate::assets::icon;
 use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
-use crate::components::pdf_preview::{PdfPreviewActions, render_pdf_preview};
+use crate::components::pdf_preview::{PdfPreviewActions, PdfPreviewViewState, render_pdf_preview};
 use crate::components::tools_panel::{ToolsPanelActions, render_tools_panel};
-use crate::models::{OpenTab, SidebarTab, TexEngine, ZoomLevel, is_image_file};
+use crate::models::{
+    OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
+};
 use crate::theme::{
     BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE, BORDER_DIVIDER, BORDER_INPUT,
     N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG,
@@ -34,9 +40,7 @@ pub fn render_workspace(
     div()
         .size_full()
         .bg(color(BG_APP))
-        .px(px(8.0))
-        .pb(px(8.0))
-        .pt(px(0.0))
+        .p(px(8.0))
         .flex()
         .flex_row()
         // 1. Left Sidebar
@@ -158,64 +162,68 @@ pub fn render_workspace(
                             })
                             // Floating Bottom AI Dock (shown on code/file tabs, not chat tabs)
                             .when(!is_chat_tab, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(12.0))
-                                        .left(px(16.0))
-                                        .right(px(16.0))
-                                        .flex()
-                                        .justify_center()
-                                        .child(render_floating_ai_dock(
-                                            ws.show_welcome_dock,
-                                            &ws.dock_input,
-                                            AiDockActions {
-                                                on_dismiss_welcome: {
-                                                    let e = app_entity.clone();
-                                                    Rc::new(move |_, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            if let crate::app::AppScreen::Workspace(w) =
-                                                                &mut this.screen
-                                                            {
-                                                                w.show_welcome_dock = false;
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                },
-                                                on_submit_prompt: {
-                                                    let e = app_entity.clone();
-                                                    Rc::new(move |w, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.submit_dock_prompt(w, cx);
-                                                        });
-                                                    })
-                                                },
-                                                on_placeholder_attach: {
-                                                    let e = app_entity.clone();
-                                                    Rc::new(move |_, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.show_toast(
-                                                                "AI file upload is a placeholder in local Prism",
-                                                                cx,
-                                                            );
-                                                        });
-                                                    })
-                                                },
-                                                on_placeholder_voice: {
-                                                    let e = app_entity.clone();
-                                                    Rc::new(move |_, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.show_toast(
-                                                                "Voice mode is a placeholder in local Prism",
-                                                                cx,
-                                                            );
-                                                        });
-                                                    })
-                                                },
+                                let dock_wrap = div()
+                                    .absolute()
+                                    .left(px(16.0))
+                                    .right(px(16.0))
+                                    .flex()
+                                    .justify_center()
+                                    .child(render_floating_ai_dock(
+                                        ws.show_welcome_dock,
+                                        &ws.dock_input,
+                                        AiDockActions {
+                                            on_dismiss_welcome: {
+                                                let e = app_entity.clone();
+                                                Rc::new(move |_, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        if let crate::app::AppScreen::Workspace(w) =
+                                                            &mut this.screen
+                                                        {
+                                                            w.show_welcome_dock = false;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
                                             },
-                                        )),
-                                )
+                                            on_submit_prompt: {
+                                                let e = app_entity.clone();
+                                                Rc::new(move |w, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        this.submit_dock_prompt(w, cx);
+                                                    });
+                                                })
+                                            },
+                                            on_placeholder_attach: {
+                                                let e = app_entity.clone();
+                                                Rc::new(move |_, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        this.show_toast(
+                                                            "AI file upload is a placeholder in local Prism",
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                            },
+                                            on_placeholder_voice: {
+                                                let e = app_entity.clone();
+                                                Rc::new(move |_, cx| {
+                                                    e.update(cx, |this, cx| {
+                                                        this.show_toast(
+                                                            "Voice mode is a placeholder in local Prism",
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                            },
+                                        },
+                                    ));
+                                d.child(anim::slide_from_bottom_abs(
+                                    "ws-ai-dock-anim",
+                                    220,
+                                    12.0,
+                                    14.0,
+                                    dock_wrap,
+                                ))
                             }),
                     ),
             )
@@ -240,7 +248,12 @@ pub fn render_workspace(
             )
         })
         // 3. Right Pane (PDF Preview OR Tools Panel)
-        .child(
+        .child(anim::fade_in(
+            (
+                "ws-right-pane-anim",
+                (ws.tools_open as usize) * 2 + (ws.preview_fullscreen as usize),
+            ),
+            180,
             div()
                 .when(ws.preview_fullscreen, |d| d.flex_1())
                 .when(!ws.preview_fullscreen, |d| d.w(px(ws.right_pane_width)))
@@ -372,20 +385,48 @@ pub fn render_workspace(
                     } else {
                         ws.right_pane_width
                     };
+                    let search_q = ws.pdf_search_input.read(cx).text().to_string();
                     render_pdf_preview(
                         &project_dir,
                         &ws.compile_result,
-                        ws.zoom,
-                        ws.rotation_deg,
-                        ws.current_page,
-                        ws.highlighted_heading.as_deref(),
-                        preview_pane_width,
+                        PdfPreviewViewState {
+                            zoom: ws.zoom,
+                            rotation_deg: ws.rotation_deg,
+                            current_page: ws.current_page,
+                            highlighted_heading: ws.highlighted_heading.as_deref(),
+                            pane_width: preview_pane_width,
+                            preview_fullscreen: ws.preview_fullscreen,
+                            page_size: ws.page_size,
+                            preview_layout: ws.preview_layout,
+                            cached_pages: &ws.cached_pages,
+                            search_open: ws.pdf_search_open,
+                            search_input: &ws.pdf_search_input,
+                            search_query: &search_q,
+                            search_match_idx: ws.pdf_search_match_idx,
+                            cached_total_matches: Some(if ws.pdf_search_open {
+                                ws.cached_search_matches
+                            } else {
+                                0
+                            }),
+                        },
                         PdfPreviewActions {
-                            on_toggle_zoom_menu: {
+                            on_toggle_page_style_menu: {
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| {
-                                        this.toggle_menu(ActiveMenu::ZoomOptions, cx);
+                                        this.toggle_menu(ActiveMenu::PageStyleOptions, cx);
+                                    });
+                                })
+                            },
+                            on_toggle_fullscreen: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.preview_fullscreen = !w.preview_fullscreen;
+                                        }
+                                        cx.notify();
                                     });
                                 })
                             },
@@ -407,7 +448,8 @@ pub fn render_workspace(
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
                                             w.rotation_deg = (w.rotation_deg + 270) % 360;
                                         }
                                         cx.notify();
@@ -418,8 +460,114 @@ pub fn render_workspace(
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
                                             w.rotation_deg = (w.rotation_deg + 90) % 360;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_zoom_out: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.zoom = zoom_step(w.zoom, false);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_zoom_reset: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.zoom = ZoomLevel::Fit;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_zoom_in: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.zoom = zoom_step(w.zoom, true);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_toggle_search: {
+                                let e = app_entity.clone();
+                                Rc::new(move |window, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.pdf_search_open = !w.pdf_search_open;
+                                            if w.pdf_search_open {
+                                                window.focus(&w.pdf_search_input.focus_handle(cx));
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_search_prev: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        let total = match &mut this.screen {
+                                            crate::app::AppScreen::Workspace(w) => {
+                                                w.ensure_preview_caches(cx);
+                                                w.cached_search_matches
+                                            }
+                                            _ => 0,
+                                        };
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                            && total > 0
+                                        {
+                                            let cur = w.pdf_search_match_idx % total;
+                                            w.pdf_search_match_idx = (cur + total - 1) % total;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_search_next: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        let total = match &mut this.screen {
+                                            crate::app::AppScreen::Workspace(w) => {
+                                                w.ensure_preview_caches(cx);
+                                                w.cached_search_matches
+                                            }
+                                            _ => 0,
+                                        };
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                            && total > 0
+                                        {
+                                            w.pdf_search_match_idx =
+                                                (w.pdf_search_match_idx + 1) % total;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_search_close: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.pdf_search_open = false;
                                         }
                                         cx.notify();
                                     });
@@ -429,7 +577,8 @@ pub fn render_workspace(
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
                                             w.current_page = w.current_page.saturating_sub(1).max(1);
                                         }
                                         cx.notify();
@@ -440,8 +589,11 @@ pub fn render_workspace(
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                            w.current_page += 1;
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                                        {
+                                            w.ensure_preview_caches(cx);
+                                            let max_pages = w.total_preview_pages();
+                                            w.current_page = (w.current_page + 1).min(max_pages);
                                         }
                                         cx.notify();
                                     });
@@ -456,10 +608,14 @@ pub fn render_workspace(
                         },
                     )
                 }),
-        )
+        ))
 }
 
-fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div {
+fn render_left_sidebar(
+    app: &PrismApp,
+    ws: &WorkspaceState,
+    cx: &mut Context<PrismApp>,
+) -> AnyElement {
     let _ = app;
     let file_q = ws.file_search_input.read(cx).text().trim().to_ascii_lowercase();
     let active_file_name = match ws.open_tabs.get(ws.active_tab) {
@@ -467,8 +623,7 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
         _ => None,
     };
 
-    div()
-        .w(px(ws.sidebar_width))
+    let sidebar_div = div()
         .h_full()
         .bg(color(BG_APP))
         .flex()
@@ -512,6 +667,12 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        )
+                        .child(
+                            div()
                                 .id("ws-collapse-sidebar")
                                 .size(px(32.0))
                                 .rounded(px(8.0))
@@ -552,6 +713,7 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.toggle_menu(ActiveMenu::ProjectMenu, cx);
                             }),
                         )
@@ -735,7 +897,10 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                 )
                 // Optional File Search Input
                 .when(ws.file_search_open, |d| {
-                    d.child(
+                    d.child(anim::slide_down_fade(
+                        "ws-file-search-anim",
+                        150,
+                        6.0,
                         div()
                             .h(px(34.0))
                             .px(px(10.0))
@@ -746,11 +911,14 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                             .flex()
                             .items_center()
                             .child(ws.file_search_input.clone()),
-                    )
+                    ))
                 })
                 // Optional New File Inline Input
                 .when(ws.new_file_open && ws.sidebar_tab == SidebarTab::Files, |d| {
-                    d.child(
+                    d.child(anim::slide_down_fade(
+                        "ws-new-file-anim",
+                        150,
+                        6.0,
                         div()
                             .h(px(34.0))
                             .px(px(10.0))
@@ -761,10 +929,13 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                             .flex()
                             .items_center()
                             .child(ws.new_file_input.clone()),
-                    )
+                    ))
                 })
                 // Sidebar Body (Files Tree + Outline OR Chats List)
-                .child(match ws.sidebar_tab {
+                .child(anim::fade_in(
+                    ("ws-sidebar-tab-anim", ws.sidebar_tab as usize),
+                    150,
+                    match ws.sidebar_tab {
                     SidebarTab::Files => div()
                         .flex_1()
                         .flex()
@@ -882,43 +1053,48 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                                         ),
                                 )
                                 .when(ws.outline_open, |d| {
-                                    d.child(
-                                        div()
-                                            .id("outline-list")
-                                            .max_h(px(160.0))
-                                            .overflow_y_scroll()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .children(ws.outline.iter().enumerate().map(
-                                                |(idx, entry)| {
-                                                    let line = entry.line;
-                                                    let indent =
-                                                        px(16.0 + (entry.level as f32 - 1.0) * 10.0);
-                                                    div()
-                                                        .id(("outline-entry", idx))
-                                                        .h(px(26.0))
-                                                        .pl(indent)
-                                                        .pr(px(8.0))
-                                                        .rounded(px(6.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(color(BG_HOVER)))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, _, window, cx| {
-                                                                this.jump_editor_to_line(
-                                                                    line, window, cx,
-                                                                );
-                                                            }),
-                                                        )
-                                                        .text_size(px(12.0))
-                                                        .text_color(color(TEXT_TERTIARY))
-                                                        .child(entry.title.clone())
-                                                },
-                                            )),
-                                    )
+                                    d.child(anim::slide_down_fade(
+                                        "ws-outline-anim",
+                                        160,
+                                        6.0,
+                                        div().child(
+                                            div()
+                                                .id("outline-list")
+                                                .max_h(px(160.0))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .children(ws.outline.iter().enumerate().map(
+                                                    |(idx, entry)| {
+                                                        let line = entry.line;
+                                                        let indent =
+                                                            px(16.0 + (entry.level as f32 - 1.0) * 10.0);
+                                                        div()
+                                                            .id(("outline-entry", idx))
+                                                            .h(px(26.0))
+                                                            .pl(indent)
+                                                            .pr(px(8.0))
+                                                            .rounded(px(6.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(color(BG_HOVER)))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, window, cx| {
+                                                                    this.jump_editor_to_line(
+                                                                        line, window, cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .text_size(px(12.0))
+                                                            .text_color(color(TEXT_TERTIARY))
+                                                            .child(entry.title.clone())
+                                                    },
+                                                )),
+                                        ),
+                                    ))
                                 }),
                         ),
                     SidebarTab::Chats => div()
@@ -1002,7 +1178,7 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                                     },
                                 )),
                         ),
-                }),
+                })),
         )
         // Bottom Footer Bar (TeX engine badge + Duplicate pill button)
         .child(
@@ -1044,7 +1220,8 @@ fn render_left_sidebar(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pri
                         .text_color(color(TEXT_PRIMARY))
                         .child("Duplicate"),
                 ),
-        )
+        );
+    anim::expand_width_fade("ws-sidebar-anim", 200, ws.sidebar_width, sidebar_div)
 }
 
 fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div {
@@ -1198,7 +1375,13 @@ fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div
                                     .child(icon("close", 11.0, color(TEXT_TERTIARY))),
                             )
                         })
-                })),
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
         )
         // Right: Tools / Close × pill button
         .child(
@@ -1243,7 +1426,7 @@ pub fn render_workspace_overlays(
     app: &PrismApp,
     ws: &WorkspaceState,
     cx: &mut Context<PrismApp>,
-) -> Option<Div> {
+) -> Option<AnyElement> {
     let menu = app.open_menu.as_ref()?;
     match menu {
         ActiveMenu::ProjectMenu => {
@@ -1251,10 +1434,13 @@ pub fn render_workspace_overlays(
             let pname = ws.project.summary.name.clone();
             let pid_del = pid.clone();
             let pid_ren = pid.clone();
-            Some(
+            Some(anim::slide_from_top_abs(
+                "ws-menu-project",
+                150,
+                94.0,
+                8.0,
                 div()
                     .absolute()
-                    .top(px(86.0))
                     .left(px(14.0))
                     .w(px(236.0))
                     .p(px(6.0))
@@ -1266,6 +1452,7 @@ pub fn render_workspace_overlays(
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(menu_row("Rename", "pencil", cx.listener(move |this, _, w, cx| {
                         this.open_modal(ActiveModal::RenameProject(pid_ren.clone()), &pname, w, cx);
@@ -1291,27 +1478,29 @@ pub fn render_workspace_overlays(
                     .child(menu_row("LuaLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
                         this.set_engine(TexEngine::LuaLaTeX, cx);
                     }))),
-            )
+            ))
         }
-        ActiveMenu::ZoomOptions => {
-            let items: [(&str, Option<ZoomLevel>, &str); 10] = [
-                ("Zoom to fit", Some(ZoomLevel::Fit), "Ctrl0"),
-                ("Zoom in", None, "Ctrl+"),
-                ("Zoom out", None, "Ctrl-"),
-                ("50%", Some(ZoomLevel::Percent(50)), ""),
-                ("75%", Some(ZoomLevel::Percent(75)), ""),
-                ("100%", Some(ZoomLevel::Percent(100)), ""),
-                ("150%", Some(ZoomLevel::Percent(150)), ""),
-                ("200%", Some(ZoomLevel::Percent(200)), ""),
-                ("300%", Some(ZoomLevel::Percent(300)), ""),
-                ("400%", Some(ZoomLevel::Percent(400)), ""),
+        ActiveMenu::PageStyleOptions => {
+            let layouts = [PreviewLayout::Segmented, PreviewLayout::Continuous];
+            let sizes = [
+                PageSize::Letter,
+                PageSize::A4,
+                PageSize::A3,
+                PageSize::A5,
+                PageSize::Legal,
             ];
-            Some(
+            Some(anim::slide_from_top_abs(
+                "ws-menu-pagestyle",
+                150,
+                68.0,
+                8.0,
                 div()
                     .absolute()
-                    .top(px(60.0))
-                    .right(px(46.0))
-                    .w(px(210.0))
+                    .when(ws.preview_fullscreen, |d| d.left(px(22.0)))
+                    .when(!ws.preview_fullscreen, |d| {
+                        d.right(px((ws.right_pane_width - 230.0).max(16.0)))
+                    })
+                    .w(px(228.0))
                     .p(px(6.0))
                     .rounded(px(16.0))
                     .bg(color(N50))
@@ -1321,12 +1510,23 @@ pub fn render_workspace_overlays(
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(items.into_iter().enumerate().map(|(idx, (label, level, sc))| {
+                    .child(
                         div()
-                            .id(("zoom-opt", idx))
-                            .h(px(34.0))
-                            .px(px(12.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(0x737373))
+                            .child("VIEW MODE"),
+                    )
+                    .children(layouts.into_iter().enumerate().map(|(idx, layout)| {
+                        let active = ws.preview_layout == layout;
+                        div()
+                            .id(("layout-opt", idx))
+                            .h(px(32.0))
+                            .px(px(10.0))
                             .rounded(px(10.0))
                             .flex()
                             .flex_row()
@@ -1337,31 +1537,89 @@ pub fn render_workspace_overlays(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                        match label {
-                                            "Zoom in" => w.zoom = zoom_step(w.zoom, true),
-                                            "Zoom out" => w.zoom = zoom_step(w.zoom, false),
-                                            _ => {
-                                                if let Some(lv) = level {
-                                                    w.zoom = lv;
-                                                }
-                                            }
-                                        }
+                                        w.preview_layout = layout;
+                                        w.current_page = 1;
                                     }
                                     this.open_menu = None;
                                     cx.notify();
                                 }),
                             )
-                            .child(div().text_size(px(13.0)).text_color(color(N900)).child(label))
-                            .child(div().text_size(px(12.0)).text_color(color(0x737373)).child(sc))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(color(N900))
+                                    .child(layout.label()),
+                            )
+                            .when(active, |d| d.child(icon("check", 13.0, color(N900))))
+                    }))
+                    .child(div().my(px(4.0)).h(px(1.0)).bg(color(N150)))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(0x737373))
+                            .child("PAGE SIZE"),
+                    )
+                    .children(sizes.into_iter().enumerate().map(|(idx, size)| {
+                        let active = ws.page_size == size;
+                        div()
+                            .id(("pagesize-opt", idx))
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(px(10.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(0xf1f1f1)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                        w.page_size = size;
+                                        w.current_page = 1;
+                                    }
+                                    this.open_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(color(N900))
+                                            .child(size.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(color(0x737373))
+                                            .child(size.subtitle()),
+                                    ),
+                            )
+                            .when(active, |d| d.child(icon("check", 13.0, color(N900))))
                     })),
-            )
+            ))
         }
-        ActiveMenu::PreviewMoreOptions => Some(
+        ActiveMenu::PreviewMoreOptions => Some(anim::slide_from_top_abs(
+            "ws-menu-preview-more",
+            150,
+            68.0,
+            8.0,
             div()
                 .absolute()
-                .top(px(60.0))
-                .right(px(18.0))
+                .right(px(130.0))
                 .w(px(210.0))
                 .p(px(6.0))
                 .rounded(px(16.0))
@@ -1372,6 +1630,7 @@ pub fn render_workspace_overlays(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1387,6 +1646,7 @@ pub fn render_workspace_overlays(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
                                     w.preview_fullscreen = !w.preview_fullscreen;
                                 }
@@ -1419,6 +1679,7 @@ pub fn render_workspace_overlays(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
                                 this.open_export_modal(w, cx);
                             }),
                         )
@@ -1426,7 +1687,7 @@ pub fn render_workspace_overlays(
                         .text_color(color(N900))
                         .child("Export project files"),
                 ),
-        ),
+        )),
         _ => None,
     }
 }

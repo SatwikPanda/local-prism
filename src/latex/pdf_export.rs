@@ -10,10 +10,7 @@ use crate::latex::parser::{
     ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, TableRow, parse_document,
     spans_plain_text,
 };
-use crate::models::TexEngine;
-
-const PAGE_W: f32 = 612.0; // US Letter width in pt
-const PAGE_H: f32 = 792.0; // US Letter height in pt
+use crate::models::{PageSize, TexEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PdfFont {
@@ -71,19 +68,24 @@ struct PdfDocBuilder {
     cur_stream: Vec<u8>,
     cur_annots: Vec<LinkAnnot>,
     y: f32,
+    page_w: f32,
+    page_h: f32,
     margin_top: f32,
     margin_bottom: f32,
     images: Vec<PdfImageAsset>,
 }
 
 impl PdfDocBuilder {
-    fn new(style: &DocStyle) -> Self {
+    fn new(style: &DocStyle, page_size: PageSize) -> Self {
+        let (page_w, page_h) = page_size.dimensions_pt();
         Self {
             pages: Vec::new(),
             page_annots: Vec::new(),
             cur_stream: Vec::new(),
             cur_annots: Vec::new(),
-            y: PAGE_H - style.margin_top,
+            y: page_h - style.margin_top,
+            page_w,
+            page_h,
             margin_top: style.margin_top,
             margin_bottom: style.margin_bottom,
             images: Vec::new(),
@@ -95,11 +97,11 @@ impl PdfDocBuilder {
             self.pages.push(std::mem::take(&mut self.cur_stream));
             self.page_annots.push(std::mem::take(&mut self.cur_annots));
         }
-        self.y = PAGE_H - self.margin_top;
+        self.y = self.page_h - self.margin_top;
     }
 
     fn ensure_space(&mut self, needed_h: f32) {
-        if self.y - needed_h < self.margin_bottom && self.y < PAGE_H - self.margin_top - 1.0 {
+        if self.y - needed_h < self.margin_bottom && self.y < self.page_h - self.margin_top - 1.0 {
             self.new_page();
         }
     }
@@ -317,7 +319,8 @@ impl PdfDocBuilder {
             };
 
             let page_dict = format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.0} {PAGE_H:.0}] /Resources {resources_str}{annots_entry} /Contents {content_id} 0 R >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources {resources_str}{annots_entry} /Contents {content_id} 0 R >>",
+                self.page_w, self.page_h
             );
             objects.push((page_id, page_dict.into_bytes()));
 
@@ -1327,7 +1330,7 @@ fn render_block_into_pdf(
             let raw_lines: Vec<&str> = raw.lines().collect();
             let line_count = raw_lines.len().max(1);
             let box_h = line_count as f32 * code_lh + 10.0;
-            if box_h < PAGE_H - style.margin_top - style.margin_bottom {
+            if box_h < pdf.page_h - style.margin_top - style.margin_bottom {
                 pdf.ensure_space(box_h);
             }
             let top_y = pdf.y;
@@ -1754,10 +1757,20 @@ fn render_table_into_pdf(
     pdf.y -= 5.0;
 }
 
+#[cfg(test)]
 pub fn generate_builtin_pdf_bytes(project_dir: &Path, source: &str) -> Vec<u8> {
+    generate_builtin_pdf_bytes_with_page_size(project_dir, source, PageSize::Letter)
+}
+
+pub fn generate_builtin_pdf_bytes_with_page_size(
+    project_dir: &Path,
+    source: &str,
+    page_size: PageSize,
+) -> Vec<u8> {
     let doc = parse_document(source);
-    let mut builder = PdfDocBuilder::new(&doc.style);
-    let content_w = (PAGE_W - doc.style.margin_left - doc.style.margin_right).max(120.0);
+    let mut builder = PdfDocBuilder::new(&doc.style, page_size);
+    let (page_w, _) = page_size.dimensions_pt();
+    let content_w = (page_w - doc.style.margin_left - doc.style.margin_right).max(120.0);
     for block in &doc.blocks {
         render_block_into_pdf(
             &mut builder,
@@ -1787,6 +1800,7 @@ pub fn export_project_pdf(
     main_file: &str,
     source: &str,
     engine: TexEngine,
+    page_size: PageSize,
     output_pdf_path: &Path,
 ) -> Result<String> {
     if let Some(parent) = output_pdf_path.parent() {
@@ -1820,7 +1834,7 @@ pub fn export_project_pdf(
         }
     }
 
-    let pdf_bytes = generate_builtin_pdf_bytes(project_dir, source);
+    let pdf_bytes = generate_builtin_pdf_bytes_with_page_size(project_dir, source, page_size);
     fs::write(output_pdf_path, &pdf_bytes)
         .with_context(|| format!("writing PDF to {}", output_pdf_path.display()))?;
     Ok("Downloaded PDF".to_string())
@@ -2047,6 +2061,19 @@ A & 42 \\
         assert!(text.contains("https://www.linkedin.com/in/satwik-kumar-panda-4622b2287/"));
         assert!(text.contains("/Count 2"));
         assert!(text.ends_with("%%EOF"));
+    }
+
+    #[test]
+    fn generates_pdf_with_a4_and_a3_page_sizes() {
+        let a4_bytes =
+            generate_builtin_pdf_bytes_with_page_size(Path::new("."), SAMPLE_RESUME_TEX, PageSize::A4);
+        let a4_text = String::from_utf8_lossy(&a4_bytes);
+        assert!(a4_text.contains("/MediaBox [0 0 595 842]"));
+
+        let a3_bytes =
+            generate_builtin_pdf_bytes_with_page_size(Path::new("."), SAMPLE_RESUME_TEX, PageSize::A3);
+        let a3_text = String::from_utf8_lossy(&a3_bytes);
+        assert!(a3_text.contains("/MediaBox [0 0 842 1191]"));
     }
 
     #[test]

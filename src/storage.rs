@@ -377,6 +377,17 @@ impl LocalStorage {
         Ok(fs::read_to_string(path)?)
     }
 
+    pub fn save_file_content_only(
+        &self,
+        project_id: &str,
+        file_name: &str,
+        content: &str,
+    ) -> Result<()> {
+        let path = self.project_dir(project_id).join(file_name);
+        fs::write(path, content)?;
+        Ok(())
+    }
+
     pub fn save_file_text(&self, project_id: &str, file_name: &str, content: &str) -> Result<()> {
         let path = self.project_dir(project_id).join(file_name);
         fs::write(path, content)?;

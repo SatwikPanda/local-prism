@@ -13,13 +13,19 @@ pub fn highlight_latex_line(line: &str, font: &Font) -> Vec<TextRun> {
 
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut runs: Vec<TextRun> = Vec::new();
+    let mut runs: Vec<TextRun> = Vec::with_capacity(8);
+    let col_comment = color(SYNTAX_COMMENT);
+    let col_math = color(SYNTAX_MATH);
+    let col_command = color(SYNTAX_COMMAND);
+    let col_delim = color(SYNTAX_DELIM);
+    let col_option = color(SYNTAX_OPTION);
+    let col_plain = color(SYNTAX_PLAIN);
     let mut i = 0;
 
     while i < len {
         // 1. Comment `%` (unless escaped `\%`)
         if bytes[i] == b'%' {
-            push_run(&mut runs, len - i, font, color(SYNTAX_COMMENT));
+            push_run(&mut runs, len - i, font, col_comment);
             break;
         }
 
@@ -44,7 +50,7 @@ pub fn highlight_latex_line(line: &str, font: &Font) -> Vec<TextRun> {
                 }
                 i += 1;
             }
-            push_run(&mut runs, i - start, font, color(SYNTAX_MATH));
+            push_run(&mut runs, i - start, font, col_math);
             continue;
         }
 
@@ -55,7 +61,7 @@ pub fn highlight_latex_line(line: &str, font: &Font) -> Vec<TextRun> {
             if i < len {
                 if matches!(bytes[i], b'[' | b']') {
                     i += 1;
-                    push_run(&mut runs, i - start, font, color(SYNTAX_MATH));
+                    push_run(&mut runs, i - start, font, col_math);
                     continue;
                 } else if bytes[i].is_ascii_alphabetic() {
                     while i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'*') {
@@ -63,38 +69,42 @@ pub fn highlight_latex_line(line: &str, font: &Font) -> Vec<TextRun> {
                     }
                     let cmd = &line[start..i];
                     let cmd_color = if is_math_command(cmd) {
-                        color(SYNTAX_MATH)
+                        col_math
                     } else {
-                        color(SYNTAX_COMMAND)
+                        col_command
                     };
                     push_run(&mut runs, i - start, font, cmd_color);
                     continue;
                 } else {
                     // Single non-ASCII or escaped char (`\\`, `\%`, `\{`, `\}`)
-                    let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    let ch_len = if bytes[i] < 0x80 {
+                        1
+                    } else {
+                        line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+                    };
                     i += ch_len;
-                    push_run(&mut runs, i - start, font, color(SYNTAX_COMMAND));
+                    push_run(&mut runs, i - start, font, col_command);
                     continue;
                 }
             } else {
-                push_run(&mut runs, 1, font, color(SYNTAX_COMMAND));
+                push_run(&mut runs, 1, font, col_command);
                 continue;
             }
         }
 
         // 4. Bracketed option `[...]` on same line
         if bytes[i] == b'[' {
-            push_run(&mut runs, 1, font, color(SYNTAX_DELIM));
+            push_run(&mut runs, 1, font, col_delim);
             i += 1;
             let opt_start = i;
             while i < len && bytes[i] != b']' && bytes[i] != b'\\' && bytes[i] != b'%' {
                 i += 1;
             }
             if i > opt_start {
-                push_run(&mut runs, i - opt_start, font, color(SYNTAX_OPTION));
+                push_run(&mut runs, i - opt_start, font, col_option);
             }
             if i < len && bytes[i] == b']' {
-                push_run(&mut runs, 1, font, color(SYNTAX_DELIM));
+                push_run(&mut runs, 1, font, col_delim);
                 i += 1;
             }
             continue;
@@ -102,18 +112,22 @@ pub fn highlight_latex_line(line: &str, font: &Font) -> Vec<TextRun> {
 
         // 5. Braces & brackets
         if matches!(bytes[i], b'{' | b'}' | b']') {
-            push_run(&mut runs, 1, font, color(SYNTAX_DELIM));
+            push_run(&mut runs, 1, font, col_delim);
             i += 1;
             continue;
         }
 
-        // 6. Plain UTF-8 run up to next special delimiter
+        // 6. Plain UTF-8 run up to next special delimiter (ASCII fast-path)
         let start = i;
         while i < len && !matches!(bytes[i], b'\\' | b'%' | b'$' | b'{' | b'}' | b'[' | b']') {
-            let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            i += ch_len;
+            if bytes[i] < 0x80 {
+                i += 1;
+            } else {
+                let ch_len = line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                i += ch_len;
+            }
         }
-        push_run(&mut runs, i - start, font, color(SYNTAX_PLAIN));
+        push_run(&mut runs, i - start, font, col_plain);
     }
 
     runs

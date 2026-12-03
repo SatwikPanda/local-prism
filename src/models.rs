@@ -79,6 +79,7 @@ pub enum ZoomLevel {
 }
 
 impl ZoomLevel {
+    #[allow(dead_code)]
     pub fn label(self) -> String {
         match self {
             Self::Fit => "Zoom to fit".to_string(),
@@ -90,6 +91,82 @@ impl ZoomLevel {
         match self {
             Self::Fit => 1.0,
             Self::Percent(p) => (p as f32) / 100.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageSize {
+    #[default]
+    Letter,
+    A4,
+    A3,
+    A5,
+    Legal,
+}
+
+impl PageSize {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Letter => "US Letter",
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+            Self::A5 => "A5",
+            Self::Legal => "US Legal",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Letter => "Letter",
+            Self::A4 => "A4",
+            Self::A3 => "A3",
+            Self::A5 => "A5",
+            Self::Legal => "Legal",
+        }
+    }
+
+    /// Physical dimensions in PDF points (1/72 inch): (width_pt, height_pt).
+    pub fn dimensions_pt(self) -> (f32, f32) {
+        match self {
+            Self::Letter => (612.0, 792.0),
+            Self::A4 => (595.3, 841.9),
+            Self::A3 => (841.9, 1190.6),
+            Self::A5 => (419.5, 595.3),
+            Self::Legal => (612.0, 1008.0),
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Letter => "8.5 × 11 in",
+            Self::A4 => "210 × 297 mm",
+            Self::A3 => "297 × 420 mm",
+            Self::A5 => "148 × 210 mm",
+            Self::Legal => "8.5 × 14 in",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewLayout {
+    #[default]
+    Segmented,
+    Continuous,
+}
+
+impl PreviewLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Segmented => "Segmented pages",
+            Self::Continuous => "Continuous",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Segmented => "Pages",
+            Self::Continuous => "Continuous",
         }
     }
 }

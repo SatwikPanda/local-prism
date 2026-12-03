@@ -160,9 +160,9 @@ pub struct LatexDoc {
 }
 
 pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
-    spans
-        .iter()
-        .map(|s| match s {
+    let mut cap = 0usize;
+    for s in spans {
+        cap += match s {
             InlineSpan::Text(t)
             | InlineSpan::Bold(t)
             | InlineSpan::Italic(t)
@@ -173,21 +173,45 @@ pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
             | InlineSpan::SmallCaps(t)
             | InlineSpan::Math(t)
             | InlineSpan::Superscript(t)
-            | InlineSpan::Subscript(t) => t.as_str(),
-            InlineSpan::Run { text, .. } => text.as_str(),
-            InlineSpan::Link { label, .. } => label.as_str(),
-            InlineSpan::LatexLogo => "LaTeX",
-            InlineSpan::LineBreak => "\n",
-        })
-        .collect::<Vec<_>>()
-        .join("")
+            | InlineSpan::Subscript(t) => t.len(),
+            InlineSpan::Run { text, .. } => text.len(),
+            InlineSpan::Link { label, .. } => label.len(),
+            InlineSpan::LatexLogo => 5,
+            InlineSpan::LineBreak => 1,
+        };
+    }
+    let mut out = String::with_capacity(cap);
+    for s in spans {
+        match s {
+            InlineSpan::Text(t)
+            | InlineSpan::Bold(t)
+            | InlineSpan::Italic(t)
+            | InlineSpan::BoldItalic(t)
+            | InlineSpan::Code(t)
+            | InlineSpan::Underline(t)
+            | InlineSpan::Strikethrough(t)
+            | InlineSpan::SmallCaps(t)
+            | InlineSpan::Math(t)
+            | InlineSpan::Superscript(t)
+            | InlineSpan::Subscript(t) => out.push_str(t),
+            InlineSpan::Run { text, .. } => out.push_str(text),
+            InlineSpan::Link { label, .. } => out.push_str(label),
+            InlineSpan::LatexLogo => out.push_str("LaTeX"),
+            InlineSpan::LineBreak => out.push('\n'),
+        }
+    }
+    out
 }
 
 pub fn parse_outline(source: &str) -> Vec<OutlineEntry> {
     let mut entries = Vec::new();
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with('%') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('%')
+            || !trimmed.contains('\\')
+            || (!trimmed.contains("section") && !trimmed.contains("chapter"))
+        {
             continue;
         }
         let specs = [
@@ -522,11 +546,13 @@ fn apply_geometry_options(opts: &str, style: &mut DocStyle) {
 
 fn extract_metadata(source: &str) -> DocMetadata {
     let mut meta = DocMetadata::default();
-    let cleaned: String = source
-        .lines()
-        .map(strip_comment)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut cleaned = String::with_capacity(source.len());
+    for (idx, line) in source.lines().enumerate() {
+        if idx > 0 {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(strip_comment(line));
+    }
 
     // Parse \documentclass[...]{...}
     if let Some(pos) = cleaned.find("\\documentclass") {
@@ -752,58 +778,66 @@ fn expand_macros(body: &str, macros: &[MacroDef]) -> String {
     for _pass in 0..12 {
         let mut changed = false;
         for m in macros {
+            if !out.contains(&m.name) {
+                continue;
+            }
             let mut next = String::with_capacity(out.len());
             let mut i = 0;
             let bytes = out.as_bytes();
             while i < out.len() {
-                if out[i..].starts_with(&m.name) {
-                    let after = i + m.name.len();
-                    let boundary_ok = out[after..]
-                        .chars()
-                        .next()
-                        .map(|c| !c.is_ascii_alphabetic())
-                        .unwrap_or(true);
-                    if boundary_ok {
-                        if m.num_args == 0 {
-                            next.push_str(&m.body);
-                            if out[after..].starts_with("{}") {
-                                i = after + 2;
-                            } else {
-                                i = after;
+                let Some(rel) = out[i..].find(&m.name) else {
+                    next.push_str(&out[i..]);
+                    break;
+                };
+                let match_pos = i + rel;
+                if match_pos > i {
+                    next.push_str(&out[i..match_pos]);
+                }
+                let after = match_pos + m.name.len();
+                let boundary_ok = out[after..]
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_alphabetic())
+                    .unwrap_or(true);
+                if boundary_ok {
+                    if m.num_args == 0 {
+                        next.push_str(&m.body);
+                        if out[after..].starts_with("{}") {
+                            i = after + 2;
+                        } else {
+                            i = after;
+                        }
+                        changed = true;
+                        continue;
+                    } else {
+                        let mut cursor = after;
+                        let mut args = Vec::with_capacity(m.num_args);
+                        let mut ok = true;
+                        for _ in 0..m.num_args {
+                            while cursor < out.len() && bytes[cursor].is_ascii_whitespace() {
+                                cursor += 1;
                             }
+                            if cursor < out.len()
+                                && bytes[cursor] == b'{'
+                                && let Some(end) = find_matching_brace(&out, cursor)
+                            {
+                                args.push(out[cursor + 1..end].to_string());
+                                cursor = end + 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            next.push_str(&substitute_macro_params(&m.body, &args));
+                            i = cursor;
                             changed = true;
                             continue;
-                        } else {
-                            let mut cursor = after;
-                            let mut args = Vec::with_capacity(m.num_args);
-                            let mut ok = true;
-                            for _ in 0..m.num_args {
-                                while cursor < out.len() && bytes[cursor].is_ascii_whitespace() {
-                                    cursor += 1;
-                                }
-                                if cursor < out.len()
-                                    && bytes[cursor] == b'{'
-                                    && let Some(end) = find_matching_brace(&out, cursor)
-                                {
-                                    args.push(out[cursor + 1..end].to_string());
-                                    cursor = end + 1;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                next.push_str(&substitute_macro_params(&m.body, &args));
-                                i = cursor;
-                                changed = true;
-                                continue;
-                            }
                         }
                     }
                 }
-                let ch = out[i..].chars().next().unwrap();
-                next.push(ch);
-                i += ch.len_utf8();
+                next.push_str(&m.name);
+                i = after;
             }
             out = next;
         }
@@ -2042,8 +2076,10 @@ fn clean_linebreak_whitespace(spans: &mut Vec<InlineSpan>) {
             | InlineSpan::BoldItalic(t)
             | InlineSpan::Run { text: t, .. } => {
                 if at_line_start {
-                    let trimmed = t.trim_start_matches(' ').to_string();
-                    *t = trimmed;
+                    if t.starts_with(' ') {
+                        let leading = t.len() - t.trim_start_matches(' ').len();
+                        t.drain(..leading);
+                    }
                     if !t.is_empty() {
                         at_line_start = false;
                     }
@@ -2067,8 +2103,10 @@ fn clean_linebreak_whitespace(spans: &mut Vec<InlineSpan>) {
             | InlineSpan::BoldItalic(t)
             | InlineSpan::Run { text: t, .. } => {
                 if at_line_end {
-                    let trimmed = t.trim_end_matches(' ').to_string();
-                    *t = trimmed;
+                    let trimmed_len = t.trim_end_matches(' ').len();
+                    if trimmed_len < t.len() {
+                        t.truncate(trimmed_len);
+                    }
                     if !t.is_empty() {
                         at_line_end = false;
                     }
@@ -2879,7 +2917,14 @@ fn pretty_math_inner(input: &str, depth: usize) -> String {
         i += ch.len_utf8();
     }
 
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut collapsed = String::with_capacity(out.len());
+    for word in out.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
 }
 
 fn read_script_arg(s: &str, start: usize) -> (String, usize) {

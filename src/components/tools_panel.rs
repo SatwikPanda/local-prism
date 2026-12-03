@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
-use gpui::{Div, Entity, FontWeight, MouseButton, div, prelude::*, px};
+use gpui::{Div, Entity, FontWeight, MouseButton, WindowControlArea, div, prelude::*, px};
 
+use crate::anim;
 use crate::assets::icon;
 use crate::components::text_input::TextInput;
 use crate::models::{
@@ -87,9 +88,10 @@ pub fn render_tools_panel(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(20.0))
-                .h(px(48.0))
-                .px(px(18.0))
+                .gap(px(14.0))
+                .h(px(56.0))
+                .pl(px(16.0))
+                .pr(px(126.0))
                 .border_b_1()
                 .border_color(color(BORDER_DIVIDER))
                 .children(tab_items.into_iter().enumerate().map(|(idx, (tab, label))| {
@@ -131,9 +133,26 @@ pub fn render_tools_panel(
                                     .bg(color(TEXT_PRIMARY)),
                             )
                         })
-                })),
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
         )
-        .child(div().id("tools-body").flex_1().overflow_y_scroll().child(body))
+        .child(
+            div()
+                .id("tools-body")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(anim::slide_up_fade(
+                    ("tools-body-anim", active_tab as usize),
+                    160,
+                    8.0,
+                    body,
+                )),
+        )
 }
 
 fn render_project_info(stats: &DocumentStats) -> Div {

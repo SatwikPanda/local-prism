@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use gpui::{
@@ -7,8 +8,6 @@ use gpui::{
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
     fill, point, prelude::*, px, relative, size,
 };
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::theme::{TEXT_PLACEHOLDER, TEXT_PRIMARY, color, color_alpha};
 
 actions!(
@@ -222,7 +221,10 @@ impl TextInput {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            let target = self.index_for_mouse_position(event.position);
+            if target != self.cursor_offset() {
+                self.select_to(target, cx);
+            }
         }
     }
 
@@ -271,6 +273,9 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
+        if self.content.is_ascii() {
+            return offset.min(self.content.len());
+        }
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
         for ch in self.content.chars() {
@@ -284,6 +289,9 @@ impl TextInput {
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
+        if self.content.is_ascii() {
+            return offset.min(self.content.len());
+        }
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
         for ch in self.content.chars() {
@@ -305,18 +313,11 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        crate::components::code_editor::prev_grapheme_boundary(&self.content, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+        crate::components::code_editor::next_grapheme_boundary(&self.content, offset)
     }
 }
 
@@ -366,7 +367,11 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clean = new_text.replace(['\r', '\n'], "");
+        let clean: Cow<'_, str> = if new_text.contains(['\r', '\n']) {
+            Cow::Owned(new_text.replace(['\r', '\n'], ""))
+        } else {
+            Cow::Borrowed(new_text)
+        };
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use gpui::{
@@ -78,11 +80,11 @@ pub fn bind_code_editor_keys(cx: &mut App) {
 
 #[derive(Debug, Clone)]
 pub enum CodeEditorEvent {
-    Changed(String),
+    Changed,
     CursorMoved,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LineRange {
     start: usize,
     end: usize, // excludes trailing '\n'
@@ -91,18 +93,26 @@ struct LineRange {
 pub struct LatexCodeEditor {
     focus_handle: FocusHandle,
     content: String,
+    all_ascii: bool,
     line_ranges: Vec<LineRange>,
+    line_versions: Vec<u64>,
+    next_line_version: u64,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    undo_stack: Vec<(String, Range<usize>)>,
+    undo_stack: VecDeque<(String, Range<usize>)>,
     redo_stack: Vec<(String, Range<usize>)>,
     scroll_y: f32,
     line_height: f32,
     font_size: f32,
     gutter_width: f32,
+    mono_font: gpui::Font,
+    ui_font: gpui::Font,
     last_bounds: Option<Bounds<Pixels>>,
     last_shaped_lines: Vec<(usize, ShapedLine)>, // (line_index, shaped)
+    shaped_code_cache: HashMap<usize, (u64, ShapedLine)>,
+    shaped_num_cache: HashMap<(usize, bool), ShapedLine>,
+    cached_hint_line: Option<ShapedLine>,
     is_selecting: bool,
     bottom_padding_px: f32,
 }
@@ -112,22 +122,32 @@ impl EventEmitter<CodeEditorEvent> for LatexCodeEditor {}
 impl LatexCodeEditor {
     pub fn new(cx: &mut Context<Self>, initial: &str) -> Self {
         let normalized = initial.replace("\r\n", "\n");
+        let all_ascii = normalized.is_ascii();
         let line_ranges = compute_line_ranges(&normalized);
+        let line_versions = vec![1; line_ranges.len()];
         Self {
             focus_handle: cx.focus_handle(),
             content: normalized,
+            all_ascii,
             line_ranges,
+            line_versions,
+            next_line_version: 1,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             scroll_y: 0.0,
             line_height: 22.0,
             font_size: 13.5,
             gutter_width: 48.0,
+            mono_font: font(FONT_MONO),
+            ui_font: font("Segoe UI"),
             last_bounds: None,
             last_shaped_lines: Vec::new(),
+            shaped_code_cache: HashMap::new(),
+            shaped_num_cache: HashMap::new(),
+            cached_hint_line: None,
             is_selecting: false,
             bottom_padding_px: 190.0,
         }
@@ -137,10 +157,20 @@ impl LatexCodeEditor {
         &self.content
     }
 
+    fn reset_line_caches(&mut self) {
+        self.next_line_version = self.next_line_version.wrapping_add(1);
+        self.line_versions
+            .resize(self.line_ranges.len(), self.next_line_version);
+        self.line_versions.fill(self.next_line_version);
+        self.shaped_code_cache.clear();
+    }
+
     pub fn set_text(&mut self, new_text: &str, cx: &mut Context<Self>) {
         let normalized = new_text.replace("\r\n", "\n");
+        self.all_ascii = normalized.is_ascii();
         self.content = normalized;
         self.line_ranges = compute_line_ranges(&self.content);
+        self.reset_line_caches();
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -207,13 +237,7 @@ impl LatexCodeEditor {
     }
 
     fn line_col_for_offset(&self, offset: usize) -> (usize, usize) {
-        let clamped = offset.min(self.content.len());
-        for (i, lr) in self.line_ranges.iter().enumerate() {
-            if clamped <= lr.end || i + 1 == self.line_ranges.len() {
-                return (i, clamped.saturating_sub(lr.start));
-            }
-        }
-        (0, 0)
+        find_line_col(&self.line_ranges, self.content.len(), offset)
     }
 
     fn offset_for_line_col(&self, line_idx: usize, col_bytes: usize) -> usize {
@@ -229,30 +253,54 @@ impl LatexCodeEditor {
 
     fn push_undo(&mut self) {
         self.undo_stack
-            .push((self.content.clone(), self.selected_range.clone()));
+            .push_back((self.content.clone(), self.selected_range.clone()));
         if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
 
     fn apply_edit(&mut self, range: Range<usize>, insert: &str, cx: &mut Context<Self>) {
         self.push_undo();
-        let clean = insert.replace("\r\n", "\n");
+        let clean: Cow<'_, str> = if insert.contains('\r') {
+            Cow::Owned(insert.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(insert)
+        };
         let start = range.start.min(self.content.len());
         let end = range.end.min(self.content.len());
-        let mut next = String::with_capacity(self.content.len() + clean.len());
-        next.push_str(&self.content[..start]);
-        next.push_str(&clean);
-        next.push_str(&self.content[end..]);
-        self.content = next;
-        self.line_ranges = compute_line_ranges(&self.content);
+        let had_newline_removed = self.content[start..end].contains('\n');
+        let has_newline_inserted = clean.contains('\n');
+        let removed_non_ascii = !self.content[start..end].is_ascii();
+
+        self.content.replace_range(start..end, &clean);
+        if self.all_ascii && !clean.is_ascii() {
+            self.all_ascii = false;
+        } else if !self.all_ascii && removed_non_ascii {
+            self.all_ascii = self.content.is_ascii();
+        }
+
+        if !had_newline_removed && !has_newline_inserted {
+            let (line_idx, _) = self.line_col_for_offset(start);
+            let delta = clean.len() as isize - (end - start) as isize;
+            let new_end = (self.line_ranges[line_idx].end as isize + delta) as usize;
+            apply_single_line_range_update(&mut self.line_ranges, line_idx, new_end, delta);
+            self.next_line_version = self.next_line_version.wrapping_add(1);
+            if let Some(v) = self.line_versions.get_mut(line_idx) {
+                *v = self.next_line_version;
+            }
+            self.shaped_code_cache.remove(&line_idx);
+        } else {
+            self.line_ranges = compute_line_ranges(&self.content);
+            self.reset_line_caches();
+        }
+
         let new_caret = start + clean.len();
         self.selected_range = new_caret..new_caret;
         self.selection_reversed = false;
         self.marked_range = None;
         self.ensure_cursor_visible();
-        cx.emit(CodeEditorEvent::Changed(self.content.clone()));
+        cx.emit(CodeEditorEvent::Changed);
         cx.emit(CodeEditorEvent::CursorMoved);
         cx.notify();
     }
@@ -282,18 +330,11 @@ impl LatexCodeEditor {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        prev_grapheme_boundary(&self.content, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+        next_grapheme_boundary(&self.content, offset)
     }
 
     fn left(&mut self, _: &CeLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -449,15 +490,17 @@ impl LatexCodeEditor {
     }
 
     fn undo(&mut self, _: &CeUndo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((prev_text, prev_sel)) = self.undo_stack.pop() {
+        if let Some((prev_text, prev_sel)) = self.undo_stack.pop_back() {
             self.redo_stack
                 .push((self.content.clone(), self.selected_range.clone()));
+            self.all_ascii = prev_text.is_ascii();
             self.content = prev_text;
             self.line_ranges = compute_line_ranges(&self.content);
+            self.reset_line_caches();
             self.selected_range = prev_sel;
             self.selection_reversed = false;
             self.ensure_cursor_visible();
-            cx.emit(CodeEditorEvent::Changed(self.content.clone()));
+            cx.emit(CodeEditorEvent::Changed);
             cx.notify();
         }
     }
@@ -465,13 +508,15 @@ impl LatexCodeEditor {
     fn redo(&mut self, _: &CeRedo, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((next_text, next_sel)) = self.redo_stack.pop() {
             self.undo_stack
-                .push((self.content.clone(), self.selected_range.clone()));
+                .push_back((self.content.clone(), self.selected_range.clone()));
+            self.all_ascii = next_text.is_ascii();
             self.content = next_text;
             self.line_ranges = compute_line_ranges(&self.content);
+            self.reset_line_caches();
             self.selected_range = next_sel;
             self.selection_reversed = false;
             self.ensure_cursor_visible();
-            cx.emit(CodeEditorEvent::Changed(self.content.clone()));
+            cx.emit(CodeEditorEvent::Changed);
             cx.notify();
         }
     }
@@ -521,7 +566,9 @@ impl LatexCodeEditor {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             let offset = self.offset_for_mouse_position(event.position);
-            self.select_to(offset, cx);
+            if offset != self.cursor_offset() {
+                self.select_to(offset, cx);
+            }
         }
     }
 
@@ -535,11 +582,17 @@ impl LatexCodeEditor {
             gpui::ScrollDelta::Lines(p) => -p.y * self.line_height * 2.5,
             gpui::ScrollDelta::Pixels(p) => -f32::from(p.y),
         };
+        let prev = self.scroll_y;
         self.scroll_y = (self.scroll_y + delta_px).clamp(0.0, self.max_scroll_y());
-        cx.notify();
+        if (self.scroll_y - prev).abs() > 0.01 {
+            cx.notify();
+        }
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
+        if self.all_ascii {
+            return offset.min(self.content.len());
+        }
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
         for ch in self.content.chars() {
@@ -553,6 +606,9 @@ impl LatexCodeEditor {
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
+        if self.all_ascii {
+            return offset.min(self.content.len());
+        }
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
         for ch in self.content.chars() {
@@ -689,6 +745,9 @@ struct CodePrepaintState {
     quads: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     scrollbar: Option<PaintQuad>,
+    new_num_shapes: Vec<((usize, bool), ShapedLine)>,
+    new_code_shapes: Vec<(usize, u64, ShapedLine)>,
+    new_hint_line: Option<ShapedLine>,
 }
 
 impl IntoElement for CodeEditorElement {
@@ -736,8 +795,6 @@ impl Element for CodeEditorElement {
         let lh = ed.line_height;
         let font_sz = px(ed.font_size);
         let gutter_w = ed.gutter_width;
-        let mono = font(FONT_MONO);
-        let ui = font("Segoe UI");
 
         let viewport_h = f32::from(bounds.size.height).max(1.0);
         let first_line = (ed.scroll_y / lh).floor().max(0.0) as usize;
@@ -752,13 +809,17 @@ impl Element for CodeEditorElement {
         let mut quads = Vec::new();
         let mut painted_lines = Vec::with_capacity(last_line.saturating_sub(first_line));
         let mut cursor_quad = None;
+        let mut new_num_shapes = Vec::new();
+        let mut new_code_shapes = Vec::new();
+        let mut new_hint_line = None;
 
         for line_idx in first_line..last_line {
             let lr = &ed.line_ranges[line_idx];
             let line_str = &ed.content[lr.start..lr.end];
             let y = bounds.top() + px(line_idx as f32 * lh - ed.scroll_y);
+            let is_active = line_idx == active_line_idx;
 
-            if line_idx == active_line_idx {
+            if is_active {
                 quads.push(fill(
                     Bounds::new(
                         point(bounds.left() + px(gutter_w + 6.0), y),
@@ -768,28 +829,46 @@ impl Element for CodeEditorElement {
                 ));
             }
 
-            let num_text: SharedString = format!("{}", line_idx + 1).into();
-            let num_color = if line_idx == active_line_idx {
-                color(TEXT_SECONDARY)
-            } else {
-                color(N450)
-            };
-            let num_runs = [TextRun {
-                len: num_text.len(),
-                font: mono.clone(),
-                color: num_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let line_num_shaped = window
-                .text_system()
-                .shape_line(num_text, px(12.5), &num_runs, None);
+            let line_num_shaped =
+                if let Some(cached) = ed.shaped_num_cache.get(&(line_idx, is_active)) {
+                    cached.clone()
+                } else {
+                    let num_text: SharedString = format!("{}", line_idx + 1).into();
+                    let num_color = if is_active {
+                        color(TEXT_SECONDARY)
+                    } else {
+                        color(N450)
+                    };
+                    let num_runs = [TextRun {
+                        len: num_text.len(),
+                        font: ed.mono_font.clone(),
+                        color: num_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped = window
+                        .text_system()
+                        .shape_line(num_text, px(12.5), &num_runs, None);
+                    new_num_shapes.push(((line_idx, is_active), shaped.clone()));
+                    shaped
+                };
 
+            let line_ver = ed.line_versions.get(line_idx).copied().unwrap_or(0);
             let code_shaped = if !line_str.is_empty() {
-                let runs = highlight_latex_line(line_str, &mono);
-                let shared: SharedString = line_str.to_string().into();
-                Some(window.text_system().shape_line(shared, font_sz, &runs, None))
+                if let Some((ver, cached)) = ed.shaped_code_cache.get(&line_idx)
+                    && *ver == line_ver
+                {
+                    Some(cached.clone())
+                } else {
+                    let runs = highlight_latex_line(line_str, &ed.mono_font);
+                    let shared: SharedString = line_str.to_string().into();
+                    let shaped = window
+                        .text_system()
+                        .shape_line(shared, font_sz, &runs, None);
+                    new_code_shapes.push((line_idx, line_ver, shaped.clone()));
+                    Some(shaped)
+                }
             } else {
                 None
             };
@@ -825,27 +904,31 @@ impl Element for CodeEditorElement {
             }
 
             // Inline hint "press ctrl K to ask AI" on empty active line
-            let hint_shaped = if line_idx == active_line_idx && line_str.is_empty() {
-                let hint: SharedString = "press ctrl K to ask AI".into();
-                let runs = [TextRun {
-                    len: hint.len(),
-                    font: ui.clone(),
-                    color: color(TEXT_EDITOR_HINT),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
-                Some(
-                    window
+            let hint_shaped = if is_active && line_str.is_empty() {
+                if let Some(cached) = &ed.cached_hint_line {
+                    Some(cached.clone())
+                } else {
+                    let hint: SharedString = "press ctrl K to ask AI".into();
+                    let runs = [TextRun {
+                        len: hint.len(),
+                        font: ed.ui_font.clone(),
+                        color: color(TEXT_EDITOR_HINT),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped = window
                         .text_system()
-                        .shape_line(hint, px(13.0), &runs, None),
-                )
+                        .shape_line(hint, px(13.0), &runs, None);
+                    new_hint_line = Some(shaped.clone());
+                    Some(shaped)
+                }
             } else {
                 None
             };
 
             // Cursor quad
-            if is_focused && line_idx == active_line_idx && sel.is_empty() {
+            if is_focused && is_active && sel.is_empty() {
                 let local_col = cursor_offset.saturating_sub(lr.start).min(line_str.len());
                 let cx_pos = code_shaped
                     .as_ref()
@@ -892,6 +975,9 @@ impl Element for CodeEditorElement {
             quads,
             cursor: cursor_quad,
             scrollbar,
+            new_num_shapes,
+            new_code_shapes,
+            new_hint_line,
         }
     }
 
@@ -948,6 +1034,21 @@ impl Element for CodeEditorElement {
         self.editor.update(cx, |ed, _| {
             ed.last_bounds = Some(bounds);
             ed.last_shaped_lines = cached_shapes;
+            if ed.shaped_num_cache.len() > 1024 {
+                ed.shaped_num_cache.clear();
+            }
+            for (k, v) in prepaint.new_num_shapes.drain(..) {
+                ed.shaped_num_cache.insert(k, v);
+            }
+            if ed.shaped_code_cache.len() > 512 {
+                ed.shaped_code_cache.clear();
+            }
+            for (idx, ver, v) in prepaint.new_code_shapes.drain(..) {
+                ed.shaped_code_cache.insert(idx, (ver, v));
+            }
+            if let Some(hint) = prepaint.new_hint_line.take() {
+                ed.cached_hint_line = Some(hint);
+            }
         });
     }
 }
@@ -1000,6 +1101,79 @@ impl Focusable for LatexCodeEditor {
     }
 }
 
+fn find_line_col(line_ranges: &[LineRange], content_len: usize, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(content_len);
+    let idx = line_ranges
+        .partition_point(|lr| lr.end < clamped)
+        .min(line_ranges.len().saturating_sub(1));
+    if let Some(lr) = line_ranges.get(idx) {
+        (idx, clamped.saturating_sub(lr.start))
+    } else {
+        (0, 0)
+    }
+}
+
+fn apply_single_line_range_update(
+    line_ranges: &mut [LineRange],
+    line_idx: usize,
+    new_line_end: usize,
+    delta: isize,
+) {
+    if let Some(lr) = line_ranges.get_mut(line_idx) {
+        lr.end = new_line_end;
+    }
+    if delta != 0 {
+        for lr in line_ranges.iter_mut().skip(line_idx + 1) {
+            lr.start = (lr.start as isize + delta) as usize;
+            lr.end = (lr.end as isize + delta) as usize;
+        }
+    }
+}
+
+pub fn prev_grapheme_boundary(content: &str, offset: usize) -> usize {
+    let mut end = offset.min(content.len());
+    if end == 0 {
+        return 0;
+    }
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    if content.as_bytes()[end - 1] == b'\n' {
+        return end - 1;
+    }
+    let mut win_start = end.saturating_sub(64);
+    while win_start < end && !content.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    content[win_start..end]
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(rel, _)| win_start + rel)
+        .unwrap_or(0)
+}
+
+pub fn next_grapheme_boundary(content: &str, offset: usize) -> usize {
+    let mut start = offset.min(content.len());
+    while start < content.len() && !content.is_char_boundary(start) {
+        start += 1;
+    }
+    if start >= content.len() {
+        return content.len();
+    }
+    if content.as_bytes()[start] == b'\n' {
+        return start + 1;
+    }
+    let mut win_end = (start + 64).min(content.len());
+    while win_end < content.len() && !content.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    content[start..win_end]
+        .grapheme_indices(true)
+        .nth(1)
+        .map(|(rel, _)| start + rel)
+        .unwrap_or(win_end)
+}
+
 fn compute_line_ranges(text: &str) -> Vec<LineRange> {
     let mut ranges = Vec::new();
     let mut start = 0usize;
@@ -1014,4 +1188,43 @@ fn compute_line_ranges(text: &str) -> Vec<LineRange> {
         end: text.len(),
     });
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_line_col_matches_line_boundaries() {
+        let txt = "hello\nworld\n!";
+        let ranges = compute_line_ranges(txt);
+        assert_eq!(find_line_col(&ranges, txt.len(), 0), (0, 0));
+        assert_eq!(find_line_col(&ranges, txt.len(), 5), (0, 5));
+        assert_eq!(find_line_col(&ranges, txt.len(), 6), (1, 0));
+        assert_eq!(find_line_col(&ranges, txt.len(), 11), (1, 5));
+        assert_eq!(find_line_col(&ranges, txt.len(), 12), (2, 0));
+        assert_eq!(find_line_col(&ranges, txt.len(), 99), (2, 1));
+    }
+
+    #[test]
+    fn grapheme_boundary_handles_ascii_and_unicode() {
+        let s = "ab\ncd — é";
+        assert_eq!(prev_grapheme_boundary(s, 3), 2);
+        assert_eq!(next_grapheme_boundary(s, 2), 3);
+        let e_pos = s.len() - "é".len();
+        assert_eq!(prev_grapheme_boundary(s, s.len()), e_pos);
+        assert_eq!(next_grapheme_boundary(s, e_pos), s.len());
+    }
+
+    #[test]
+    fn incremental_single_line_update_matches_full_recompute() {
+        let mut s = "first\nsecond line\nthird".to_string();
+        let mut ranges = compute_line_ranges(&s);
+        // Replace "second" (bytes 6..12) with "updated"
+        s.replace_range(6..12, "updated");
+        let delta = "updated".len() as isize - "second".len() as isize;
+        let new_end = (ranges[1].end as isize + delta) as usize;
+        apply_single_line_range_update(&mut ranges, 1, new_end, delta);
+        assert_eq!(ranges, compute_line_ranges(&s));
+    }
 }

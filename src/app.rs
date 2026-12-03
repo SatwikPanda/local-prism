@@ -1,23 +1,29 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
-    App, Context, Div, Entity, Focusable, FontWeight, KeyBinding, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Subscription, Window, actions, div, prelude::*, px,
+    AnyElement, App, Context, Entity, Focusable, FontWeight, KeyBinding, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use uuid::Uuid;
 
+use crate::anim;
+
 use crate::components::ai_dock::make_placeholder_ai_reply;
 use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
+use crate::components::pdf_preview::{
+    count_pdf_search_matches_in_blocks, count_pdf_search_matches_in_pages, paginate_blocks,
+};
 use crate::components::text_input::{TextInput, TextInputEvent};
-use crate::components::titlebar::render_titlebar;
+use crate::components::titlebar::render_floating_window_controls;
 use crate::latex::compiler::{CompileResult, compile_project};
-use crate::latex::parser::{compute_stats, parse_outline};
+use crate::latex::parser::{DocBlock, compute_stats, parse_outline};
 use crate::models::{
     ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem, DiagnosticItem, DocumentStats,
-    OpenTab, OutlineEntry, ProjectData, ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab,
-    ViewMode, ZoomLevel, is_image_file,
+    OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData, ProjectSummary, SidebarTab,
+    SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel, is_image_file,
 };
 use crate::storage::LocalStorage;
 use crate::theme::{
@@ -60,7 +66,7 @@ pub enum ActiveMenu {
     DashboardImport,
     ProjectRow(String),
     ProjectMenu,
-    ZoomOptions,
+    PageStyleOptions,
     PreviewMoreOptions,
 }
 
@@ -76,6 +82,14 @@ pub enum ActiveModal {
 pub enum SplitterKind {
     Left,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaginationCacheKey {
+    pub compile_revision: u64,
+    pub page_size: PageSize,
+    pub rotation_deg: i32,
+    pub preview_layout: PreviewLayout,
 }
 
 pub enum AppScreen {
@@ -101,9 +115,21 @@ pub struct WorkspaceState {
     pub outline: Vec<OutlineEntry>,
     pub stats: DocumentStats,
     pub compile_result: CompileResult,
+    pub compile_revision: u64,
+    pub edit_revision: u64,
+    pub dirty_file: Option<String>,
     pub tools_open: bool,
     pub tools_tab: ToolsTab,
     pub zoom: ZoomLevel,
+    pub page_size: PageSize,
+    pub preview_layout: PreviewLayout,
+    pub cached_pages: Vec<Vec<DocBlock>>,
+    pub cached_pages_key: PaginationCacheKey,
+    pub pdf_search_open: bool,
+    pub pdf_search_input: Entity<TextInput>,
+    pub pdf_search_match_idx: usize,
+    pub cached_search_key: (u64, PageSize, i32, PreviewLayout, String),
+    pub cached_search_matches: usize,
     pub rotation_deg: i32,
     pub current_page: usize,
     pub highlighted_heading: Option<String>,
@@ -115,7 +141,75 @@ pub struct WorkspaceState {
     pub comment_search_input: Entity<TextInput>,
     pub comment_draft_input: Entity<TextInput>,
     pub dragging_splitter: Option<SplitterKind>,
+    pub _compile_task: Option<Task<()>>,
+    pub _save_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
+}
+
+impl WorkspaceState {
+    pub fn ensure_preview_caches(&mut self, cx: &App) {
+        let page_key = PaginationCacheKey {
+            compile_revision: self.compile_revision,
+            page_size: self.page_size,
+            rotation_deg: self.rotation_deg,
+            preview_layout: self.preview_layout,
+        };
+        if self.cached_pages_key != page_key {
+            self.cached_pages = match self.preview_layout {
+                PreviewLayout::Continuous => Vec::new(),
+                PreviewLayout::Segmented => paginate_blocks(
+                    &self.compile_result.doc.blocks,
+                    &self.compile_result.doc.style,
+                    self.page_size,
+                    self.rotation_deg,
+                ),
+            };
+            self.cached_pages_key = page_key;
+        }
+
+        if self.pdf_search_open {
+            let q_lower = self.pdf_search_input.read(cx).text().trim().to_ascii_lowercase();
+            if q_lower.is_empty() {
+                if !self.cached_search_key.4.is_empty() || self.cached_search_matches != 0 {
+                    self.cached_search_matches = 0;
+                    self.cached_search_key = (
+                        self.compile_revision,
+                        self.page_size,
+                        self.rotation_deg,
+                        self.preview_layout,
+                        String::new(),
+                    );
+                }
+            } else {
+                let search_key = (
+                    self.compile_revision,
+                    self.page_size,
+                    self.rotation_deg,
+                    self.preview_layout,
+                    q_lower,
+                );
+                if self.cached_search_key != search_key {
+                    self.cached_search_matches = match self.preview_layout {
+                        PreviewLayout::Continuous => count_pdf_search_matches_in_blocks(
+                            &self.compile_result.doc.blocks,
+                            &search_key.4,
+                        ),
+                        PreviewLayout::Segmented => {
+                            count_pdf_search_matches_in_pages(&self.cached_pages, &search_key.4)
+                        }
+                    };
+                    self.cached_search_key = search_key;
+                }
+            }
+        }
+    }
+
+    pub fn total_preview_pages(&self) -> usize {
+        match self.preview_layout {
+            PreviewLayout::Continuous => 1,
+            PreviewLayout::Segmented => self.cached_pages.len().max(1),
+        }
+    }
 }
 
 pub struct PrismApp {
@@ -131,6 +225,9 @@ pub struct PrismApp {
     pub modal: Option<ActiveModal>,
     pub modal_input: Entity<TextInput>,
     pub toast: Option<String>,
+    pub screen_transition_seq: u64,
+    pub toast_seq: u64,
+    _toast_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
 }
 
@@ -171,6 +268,9 @@ impl PrismApp {
             modal: None,
             modal_input,
             toast: None,
+            screen_transition_seq: 0,
+            toast_seq: 0,
+            _toast_task: None,
             _app_subscriptions: vec![sub_search, sub_modal],
         }
     }
@@ -182,6 +282,7 @@ impl PrismApp {
     }
 
     pub fn toggle_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         if self.open_menu.as_ref() == Some(&menu) {
             self.open_menu = None;
         } else {
@@ -191,7 +292,20 @@ impl PrismApp {
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
         self.toast = Some(msg.into());
+        self._toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3200))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -339,6 +453,7 @@ impl PrismApp {
         self.refresh_projects();
         if was_open {
             self.screen = AppScreen::Dashboard;
+            self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         }
         self.show_toast("Project deleted", cx);
     }
@@ -348,6 +463,7 @@ impl PrismApp {
         self.open_menu = None;
         self.refresh_projects();
         self.screen = AppScreen::Dashboard;
+        self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -399,10 +515,11 @@ impl PrismApp {
         let comment_draft_input = cx.new(|cx| {
             TextInput::new(cx, "Add a comment on current line (Enter)...").with_font_size(12.5)
         });
+        let pdf_search_input = cx.new(|cx| TextInput::new(cx, "Find in PDF...").with_font_size(12.5));
 
         let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| {
-            if let CodeEditorEvent::Changed(new_text) = ev {
-                this.on_editor_text_changed(new_text.clone(), cx);
+            if matches!(ev, CodeEditorEvent::Changed) {
+                this.on_editor_text_changed(cx);
             }
         });
         let sub_fs = cx.subscribe(&file_search_input, |_, _, ev: &TextInputEvent, cx| {
@@ -449,9 +566,41 @@ impl PrismApp {
                 this.add_workspace_comment(cx);
             }
         });
+        let sub_ps = cx.subscribe(&pdf_search_input, |this, _, ev: &TextInputEvent, cx| {
+            if let AppScreen::Workspace(w) = &mut this.screen {
+                match ev {
+                    TextInputEvent::Change => {
+                        w.pdf_search_match_idx = 0;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submit(_) => {
+                        w.pdf_search_match_idx = w.pdf_search_match_idx.wrapping_add(1);
+                        cx.notify();
+                    }
+                    TextInputEvent::Cancel => {
+                        w.pdf_search_open = false;
+                        cx.notify();
+                    }
+                }
+            }
+        });
+
+        let initial_pages = paginate_blocks(
+            &compile_result.doc.blocks,
+            &compile_result.doc.style,
+            PageSize::Letter,
+            0,
+        );
+        let initial_pages_key = PaginationCacheKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+        };
 
         let focus_ed = editor.focus_handle(cx);
         self.open_menu = None;
+        self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         self.screen = AppScreen::Workspace(Box::new(WorkspaceState {
             project,
             sidebar_open: true,
@@ -470,9 +619,21 @@ impl PrismApp {
             outline,
             stats,
             compile_result,
+            compile_revision: 1,
+            edit_revision: 0,
+            dirty_file: None,
             tools_open: false,
             tools_tab: ToolsTab::ProjectInfo,
             zoom: ZoomLevel::Fit,
+            page_size: PageSize::Letter,
+            preview_layout: PreviewLayout::Segmented,
+            cached_pages: initial_pages,
+            cached_pages_key: initial_pages_key,
+            pdf_search_open: false,
+            pdf_search_input,
+            pdf_search_match_idx: 0,
+            cached_search_key: (0, PageSize::Letter, 0, PreviewLayout::Segmented, String::new()),
+            cached_search_matches: 0,
             rotation_deg: 0,
             current_page: 1,
             highlighted_heading: None,
@@ -484,45 +645,148 @@ impl PrismApp {
             comment_search_input,
             comment_draft_input,
             dragging_splitter: None,
-            _subscriptions: vec![sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd],
+            _compile_task: None,
+            _save_task: None,
+            _subscriptions: vec![
+                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ps,
+            ],
         }));
 
         window.focus(&focus_ed);
         cx.notify();
     }
 
-    fn on_editor_text_changed(&mut self, new_text: String, cx: &mut Context<Self>) {
-        let AppScreen::Workspace(w) = &mut self.screen else {
-            return;
-        };
-        let active_file = match w.open_tabs.get(w.active_tab) {
-            Some(OpenTab::File(f)) => f.clone(),
-            _ => return,
-        };
-        w.file_buffers.insert(active_file.clone(), new_text.clone());
-        let _ = self
-            .storage
-            .save_file_text(&w.project.summary.id, &active_file, &new_text);
-
-        if active_file == w.project.summary.active_main_file || active_file.ends_with(".tex") {
-            w.outline = parse_outline(&new_text);
-            w.stats = compute_stats(&new_text);
-            w.compile_result = compile_project(
-                &self.storage.project_dir(&w.project.summary.id),
-                &active_file,
-                &new_text,
-                &w.project.files,
+    fn on_editor_text_changed(&mut self, cx: &mut Context<Self>) {
+        let (
+            project_id,
+            active_file,
+            new_text,
+            rev,
+            main_file,
+            existing_files,
+            engine,
+            page_size,
+            rotation_deg,
+            preview_layout,
+        ) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let active_file = match w.open_tabs.get(w.active_tab) {
+                Some(OpenTab::File(f)) => f.clone(),
+                _ => return,
+            };
+            let new_text = w.editor.read(cx).text().to_string();
+            w.file_buffers.insert(active_file.clone(), new_text.clone());
+            w.edit_revision = w.edit_revision.wrapping_add(1);
+            w.dirty_file = Some(active_file.clone());
+            (
+                w.project.summary.id.clone(),
+                active_file,
+                new_text,
+                w.edit_revision,
+                w.project.summary.active_main_file.clone(),
+                w.project.files.clone(),
                 w.project.summary.tex_engine,
-                false,
-            );
+                w.page_size,
+                w.rotation_deg,
+                w.preview_layout,
+            )
+        };
+
+        let storage = self.storage.clone();
+        let save_pid = project_id.clone();
+        let save_file = active_file.clone();
+        let save_text = new_text.clone();
+        let save_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
+            let _ = cx
+                .background_executor()
+                .spawn(async move {
+                    storage.save_file_content_only(&save_pid, &save_file, &save_text)
+                })
+                .await;
+            let _ = this.update(cx, |this, _| {
+                if let AppScreen::Workspace(w) = &mut this.screen
+                    && w.edit_revision == rev
+                {
+                    w.dirty_file = None;
+                }
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._save_task = Some(save_task);
         }
-        cx.notify();
+
+        if active_file == main_file || active_file.ends_with(".tex") {
+            let project_dir = self.storage.project_dir(&project_id);
+            let comp_pid = project_id;
+            let comp_file = active_file;
+            let comp_text = new_text;
+            let compile_task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(75))
+                    .await;
+                let (outline, stats, compile_result, pages) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let outline = parse_outline(&comp_text);
+                        let stats = compute_stats(&comp_text);
+                        let compile_result = compile_project(
+                            &project_dir,
+                            &comp_file,
+                            &comp_text,
+                            &existing_files,
+                            engine,
+                            false,
+                        );
+                        let pages = match preview_layout {
+                            PreviewLayout::Continuous => Vec::new(),
+                            PreviewLayout::Segmented => paginate_blocks(
+                                &compile_result.doc.blocks,
+                                &compile_result.doc.style,
+                                page_size,
+                                rotation_deg,
+                            ),
+                        };
+                        (outline, stats, compile_result, pages)
+                    })
+                    .await;
+
+                let _ = this.update(cx, |this, cx| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.project.summary.id == comp_pid
+                        && w.edit_revision == rev
+                    {
+                        w.outline = outline;
+                        w.stats = stats;
+                        w.compile_result = compile_result;
+                        w.compile_revision = w.compile_revision.wrapping_add(1);
+                        w.cached_pages = pages;
+                        w.cached_pages_key = PaginationCacheKey {
+                            compile_revision: w.compile_revision,
+                            page_size,
+                            rotation_deg,
+                            preview_layout,
+                        };
+                        cx.notify();
+                    }
+                });
+            });
+            if let AppScreen::Workspace(w) = &mut self.screen {
+                w._compile_task = Some(compile_task);
+            }
+        }
     }
 
     fn save_active_buffer(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
+        w._save_task = None;
+        w.dirty_file = None;
         if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab).cloned()
             && !is_image_file(&f)
         {
@@ -807,6 +1071,8 @@ impl PrismApp {
             w.project.summary.tex_engine,
             true,
         );
+        w.compile_revision = w.compile_revision.wrapping_add(1);
+        w._compile_task = None;
         let label = w.compile_result.engine_label.clone();
         self.show_toast(format!("Compiled with {label}"), cx);
     }
@@ -821,6 +1087,7 @@ impl PrismApp {
         let main_file = w.project.summary.active_main_file.clone();
         let source = w.file_buffers.get(&main_file).cloned().unwrap_or_default();
         let engine = w.project.summary.tex_engine;
+        let page_size = w.page_size;
 
         let sanitized: String = project_name
             .chars()
@@ -849,6 +1116,7 @@ impl PrismApp {
             &main_file,
             &source,
             engine,
+            page_size,
             &out_path,
         ) {
             Ok(_) => self.show_toast(format!("Saved PDF to {}", out_path.display()), cx),
@@ -1003,7 +1271,11 @@ impl PrismApp {
         self.modal = None;
         self.toast = None;
         if let AppScreen::Workspace(w) = &mut self.screen {
-            w.preview_fullscreen = false;
+            if w.pdf_search_open {
+                w.pdf_search_open = false;
+            } else {
+                w.preview_fullscreen = false;
+            }
         }
         cx.notify();
     }
@@ -1070,10 +1342,18 @@ impl PrismApp {
         let mx = f32::from(event.position.x);
         match splitter {
             SplitterKind::Left => {
-                w.sidebar_width = (mx - 10.0).clamp(200.0, 420.0);
+                let next = (mx - 10.0).clamp(200.0, 420.0);
+                if (w.sidebar_width - next).abs() < 0.5 {
+                    return;
+                }
+                w.sidebar_width = next;
             }
             SplitterKind::Right => {
-                w.right_pane_width = (win_w - mx - 10.0).clamp(300.0, 720.0);
+                let next = (win_w - mx - 10.0).clamp(300.0, 720.0);
+                if (w.right_pane_width - next).abs() < 0.5 {
+                    return;
+                }
+                w.right_pane_width = next;
             }
         }
         cx.notify();
@@ -1088,6 +1368,9 @@ impl PrismApp {
 
 impl Render for PrismApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let AppScreen::Workspace(ws) = &mut self.screen {
+            ws.ensure_preview_caches(cx);
+        }
         let window_width = f32::from(window.bounds().size.width);
         let main_view = match &self.screen {
             AppScreen::Dashboard => render_dashboard(self, cx),
@@ -1101,10 +1384,16 @@ impl Render for PrismApp {
 
         let modal_el = render_modal(self, cx);
         let toast_text = self.toast.clone();
+        let (light_top_right, controls_top, controls_right) = match &self.screen {
+            AppScreen::Dashboard => (false, 26.0, 20.0),
+            AppScreen::Workspace(ws) => {
+                let is_pdf_top_right = !ws.tools_open || ws.preview_fullscreen;
+                (is_pdf_top_right, 20.0, 16.0)
+            }
+        };
 
         div()
-            .flex()
-            .flex_col()
+            .relative()
             .size_full()
             .bg(color(BG_APP))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -1125,61 +1414,67 @@ impl Render for PrismApp {
                     }
                 }),
             )
-            .child(render_titlebar(window))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .child(main_view)
-                    .when_some(overlay, |d, ov| d.child(ov))
-                    .when_some(modal_el, |d, m| d.child(m))
-                    .when_some(toast_text, |d, msg| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(18.0))
-                                .right(px(18.0))
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .rounded(px(12.0))
-                                .bg(color(BG_PANEL))
-                                .border_1()
-                                .border_color(color(BORDER_INPUT))
-                                .shadow(menu_shadow())
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child(msg),
-                                )
-                                .child(
-                                    div()
-                                        .id("dismiss-toast")
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toast = None;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_SECONDARY))
-                                        .child("×"),
-                                ),
-                        )
-                    }),
-            )
+            .child(anim::fade_in(
+                ("screen-view", self.screen_transition_seq),
+                180,
+                main_view,
+            ))
+            .when_some(overlay, |d, ov| d.child(ov))
+            .when_some(modal_el, |d, m| d.child(m))
+            .when_some(toast_text, |d, msg| {
+                let toast_el = div()
+                    .absolute()
+                    .right(px(18.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(color(BG_PANEL))
+                    .border_1()
+                    .border_color(color(BORDER_INPUT))
+                    .shadow(menu_shadow())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(color(TEXT_PRIMARY))
+                            .child(msg),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-toast")
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child("×"),
+                    );
+                d.child(anim::slide_from_bottom_abs(
+                    ("toast-anim", self.toast_seq),
+                    220,
+                    18.0,
+                    14.0,
+                    toast_el,
+                ))
+            })
+            .child(render_floating_window_controls(
+                window,
+                light_top_right,
+                controls_top,
+                controls_right,
+            ))
     }
 }
 
-fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<Div> {
+fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement> {
     let modal = app.modal.as_ref()?;
     let (title, hint, confirm_label) = match modal {
         ActiveModal::RenameProject(_) => ("Rename project", "Enter project name", "Rename"),
@@ -1200,109 +1495,111 @@ fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<Div> {
         ),
     };
 
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .bg(color_alpha(0x00000099))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.modal = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(440.0))
-                    .p(px(20.0))
-                    .rounded(px(16.0))
-                    .bg(color(BG_PANEL))
-                    .border_1()
-                    .border_color(color(BORDER_DIVIDER))
-                    .shadow(menu_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child(hint),
-                    )
-                    .child(
-                        div()
-                            .h(px(40.0))
-                            .px(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(color(BG_APP))
-                            .border_1()
-                            .border_color(color(BORDER_INPUT))
-                            .flex()
-                            .items_center()
-                            .child(app.modal_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .id("modal-cancel")
-                                    .h(px(34.0))
-                                    .px(px(14.0))
-                                    .rounded(radius_pill())
-                                    .bg(color(BG_ACTIVE))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.modal = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-confirm")
-                                    .h(px(34.0))
-                                    .px(px(16.0))
-                                    .rounded(radius_pill())
-                                    .bg(color(N50))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(color(N150)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.confirm_modal(cx);
-                                        }),
-                                    )
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(N900))
-                                    .child(confirm_label),
-                            ),
-                    ),
-            ),
-    )
+    let card = div()
+        .w(px(440.0))
+        .p(px(20.0))
+        .rounded(px(16.0))
+        .bg(color(BG_PANEL))
+        .border_1()
+        .border_color(color(BORDER_DIVIDER))
+        .shadow(menu_shadow())
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(TEXT_PRIMARY))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(color(TEXT_SECONDARY))
+                .child(hint),
+        )
+        .child(
+            div()
+                .h(px(40.0))
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(color(BG_APP))
+                .border_1()
+                .border_color(color(BORDER_INPUT))
+                .flex()
+                .items_center()
+                .child(app.modal_input.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("modal-cancel")
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .rounded(radius_pill())
+                        .bg(color(BG_ACTIVE))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.75))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.modal = None;
+                                cx.notify();
+                            }),
+                        )
+                        .text_size(px(13.0))
+                        .text_color(color(TEXT_PRIMARY))
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("modal-confirm")
+                        .h(px(34.0))
+                        .px(px(16.0))
+                        .rounded(radius_pill())
+                        .bg(color(N50))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(N150)))
+                        .active(|s| s.opacity(0.8))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_modal(cx);
+                            }),
+                        )
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(N900))
+                        .child(confirm_label),
+                ),
+        );
+
+    let backdrop = div()
+        .absolute()
+        .inset_0()
+        .bg(color_alpha(0x00000099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.modal = None;
+                cx.notify();
+            }),
+        )
+        .child(anim::slide_up_fade("modal-card-anim", 200, 14.0, card));
+
+    Some(anim::fade_in("modal-backdrop-anim", 150, backdrop))
 }

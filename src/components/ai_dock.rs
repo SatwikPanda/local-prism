@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use gpui::{Div, Entity, FontWeight, MouseButton, div, prelude::*, px};
 
+use crate::anim;
 use crate::assets::icon;
 use crate::components::text_input::TextInput;
 use crate::models::{ChatMessage, ChatRole};
@@ -120,6 +121,7 @@ pub fn render_floating_ai_dock(
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(color(N700)))
+                                .active(|s| s.opacity(0.75))
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     on_attach(w, cx);
                                 })
@@ -141,6 +143,7 @@ pub fn render_floating_ai_dock(
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(N700)))
+                                        .active(|s| s.opacity(0.75))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             on_voice(w, cx);
                                         })
@@ -157,6 +160,7 @@ pub fn render_floating_ai_dock(
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(0xe2e2e2)))
+                                        .active(|s| s.opacity(0.75))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             on_submit(w, cx);
                                         })
@@ -216,9 +220,9 @@ pub fn render_chat_tab_view(
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
-                .children(messages.iter().map(|m| {
+                .children(messages.iter().enumerate().map(|(idx, m)| {
                     let is_user = m.role == ChatRole::User;
-                    div()
+                    let msg_div = div()
                         .w_full()
                         .flex()
                         .flex_row()
@@ -260,7 +264,8 @@ pub fn render_chat_tab_view(
                                         .text_color(color(TEXT_PRIMARY))
                                         .child(m.content.clone()),
                                 ),
-                        )
+                        );
+                    anim::slide_up_fade(("chat-msg-anim", idx), 180, 8.0, msg_div)
                 }))
                 .into_any_element()
         })
@@ -289,6 +294,7 @@ pub fn render_chat_tab_view(
                             .border_color(color(BORDER_DIVIDER))
                             .cursor_pointer()
                             .hover(|s| s.bg(color(N700)))
+                            .active(|s| s.opacity(0.75))
                             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                 on_review(w, cx);
                             })
@@ -333,6 +339,7 @@ pub fn render_chat_tab_view(
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(N700)))
+                                        .active(|s| s.opacity(0.75))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             on_attach(w, cx);
                                         })
@@ -349,6 +356,7 @@ pub fn render_chat_tab_view(
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(color(0xe2e2e2)))
+                                        .active(|s| s.opacity(0.75))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             on_submit(w, cx);
                                         })
