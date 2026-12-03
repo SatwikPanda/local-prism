@@ -31,7 +31,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Prism".into()),
-                        appears_transparent: false,
+                        appears_transparent: true,
                         traffic_light_position: None,
                     }),
                     window_background: WindowBackgroundAppearance::Opaque,

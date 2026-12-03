@@ -29,7 +29,9 @@ pub fn render_workspace(app: &PrismApp, ws: &WorkspaceState, cx: &mut Context<Pr
     div()
         .size_full()
         .bg(color(BG_APP))
-        .p(px(8.0))
+        .px(px(8.0))
+        .pb(px(8.0))
+        .pt(px(0.0))
         .flex()
         .flex_row()
         // 1. Left Sidebar
@@ -1255,7 +1257,7 @@ pub fn render_workspace_overlays(
             Some(
                 div()
                     .absolute()
-                    .top(px(94.0))
+                    .top(px(86.0))
                     .left(px(14.0))
                     .w(px(236.0))
                     .p(px(6.0))
@@ -1299,7 +1301,7 @@ pub fn render_workspace_overlays(
             Some(
                 div()
                     .absolute()
-                    .top(px(68.0))
+                    .top(px(60.0))
                     .right(px(right_offset.max(120.0)))
                     .w(px(210.0))
                     .p(px(6.0))
@@ -1369,7 +1371,7 @@ pub fn render_workspace_overlays(
             Some(
                 div()
                     .absolute()
-                    .top(px(68.0))
+                    .top(px(60.0))
                     .right(px(46.0))
                     .w(px(210.0))
                     .p(px(6.0))
@@ -1420,7 +1422,7 @@ pub fn render_workspace_overlays(
         ActiveMenu::PreviewMoreOptions => Some(
             div()
                 .absolute()
-                .top(px(68.0))
+                .top(px(60.0))
                 .right(px(18.0))
                 .w(px(210.0))
                 .p(px(6.0))

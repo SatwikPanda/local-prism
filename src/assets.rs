@@ -48,6 +48,10 @@ impl PrismAssets {
             "icons/sort.svg" => Some(include_icon!("sort")),
             "icons/folder.svg" => Some(include_icon!("folder")),
             "icons/external_link.svg" => Some(include_icon!("external_link")),
+            "icons/window_minimize.svg" => Some(include_icon!("window_minimize")),
+            "icons/window_maximize.svg" => Some(include_icon!("window_maximize")),
+            "icons/window_restore.svg" => Some(include_icon!("window_restore")),
+            "icons/window_close.svg" => Some(include_icon!("window_close")),
             _ => None,
         }
     }
@@ -95,6 +99,10 @@ impl AssetSource for PrismAssets {
                 "sort.svg".into(),
                 "folder.svg".into(),
                 "external_link.svg".into(),
+                "window_minimize.svg".into(),
+                "window_maximize.svg".into(),
+                "window_restore.svg".into(),
+                "window_close.svg".into(),
             ])
         } else {
             Ok(Vec::new())

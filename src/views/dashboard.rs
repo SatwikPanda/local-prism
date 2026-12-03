@@ -30,7 +30,9 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         .bg(color(BG_APP))
         .flex()
         .flex_row()
-        .p(px(10.0))
+        .px(px(10.0))
+        .pb(px(10.0))
+        .pt(px(0.0))
         .gap(px(10.0))
         // Left Sidebar
         .when(app.dashboard_sidebar_open, |d| {
@@ -650,7 +652,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
         ActiveMenu::DashboardNew => Some(
             div()
                 .absolute()
-                .top(px(64.0))
+                .top(px(54.0))
                 .right(px(22.0))
                 .w(px(210.0))
                 .p(px(6.0))
@@ -675,7 +677,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
         ActiveMenu::DashboardImport => Some(
             div()
                 .absolute()
-                .top(px(64.0))
+                .top(px(54.0))
                 .right(px(134.0))
                 .w(px(230.0))
                 .p(px(6.0))
@@ -709,7 +711,7 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
             Some(
                 div()
                     .absolute()
-                    .top(px(130.0))
+                    .top(px(120.0))
                     .right(px(40.0))
                     .w(px(200.0))
                     .p(px(6.0))

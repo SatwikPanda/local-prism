@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::components::ai_dock::make_placeholder_ai_reply;
 use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
 use crate::components::text_input::{TextInput, TextInputEvent};
+use crate::components::titlebar::render_titlebar;
 use crate::latex::compiler::{CompileResult, compile_project};
 use crate::latex::parser::{compute_stats, parse_outline};
 use crate::models::{
@@ -1046,7 +1047,7 @@ impl PrismApp {
 }
 
 impl Render for PrismApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_view = match &self.screen {
             AppScreen::Dashboard => render_dashboard(self, cx),
             AppScreen::Workspace(ws) => render_workspace(self, ws, cx),
@@ -1061,7 +1062,8 @@ impl Render for PrismApp {
         let toast_text = self.toast.clone();
 
         div()
-            .relative()
+            .flex()
+            .flex_col()
             .size_full()
             .bg(color(BG_APP))
             .on_action(cx.listener(Self::on_close_overlay))
@@ -1082,49 +1084,57 @@ impl Render for PrismApp {
                     }
                 }),
             )
-            .child(main_view)
-            .when_some(overlay, |d, ov| d.child(ov))
-            .when_some(modal_el, |d, m| d.child(m))
-            .when_some(toast_text, |d, msg| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(18.0))
-                        .right(px(18.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(color(BG_PANEL))
-                        .border_1()
-                        .border_color(color(BORDER_INPUT))
-                        .shadow(menu_shadow())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
+            .child(render_titlebar(window))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .child(main_view)
+                    .when_some(overlay, |d, ov| d.child(ov))
+                    .when_some(modal_el, |d, m| d.child(m))
+                    .when_some(toast_text, |d, msg| {
+                        d.child(
                             div()
-                                .text_size(px(12.5))
-                                .text_color(color(TEXT_PRIMARY))
-                                .child(msg),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-toast")
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toast = None;
-                                        cx.notify();
-                                    }),
+                                .absolute()
+                                .bottom(px(18.0))
+                                .right(px(18.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(color(BG_PANEL))
+                                .border_1()
+                                .border_color(color(BORDER_INPUT))
+                                .shadow(menu_shadow())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child(msg),
                                 )
-                                .text_size(px(12.0))
-                                .text_color(color(TEXT_SECONDARY))
-                                .child("×"),
-                        ),
-                )
-            })
+                                .child(
+                                    div()
+                                        .id("dismiss-toast")
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toast = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .text_size(px(12.0))
+                                        .text_color(color(TEXT_SECONDARY))
+                                        .child("×"),
+                                ),
+                        )
+                    }),
+            )
     }
 }
 
