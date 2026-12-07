@@ -84,6 +84,29 @@ pub enum SplitterKind {
     Right,
 }
 
+pub const MIN_SIDEBAR_WIDTH: f32 = 200.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+pub const MIN_EDITOR_WIDTH: f32 = 320.0;
+pub const MIN_RIGHT_PANE_WIDTH: f32 = 520.0;
+pub const MAX_RIGHT_PANE_WIDTH: f32 = 760.0;
+pub const DEFAULT_RIGHT_PANE_WIDTH: f32 = 520.0;
+
+pub fn clamp_right_pane_width(
+    desired: f32,
+    window_width: f32,
+    sidebar_open: bool,
+    sidebar_width: f32,
+) -> f32 {
+    let left_occupied = if sidebar_open {
+        sidebar_width + 8.0
+    } else {
+        0.0
+    };
+    let max_for_window = (window_width - 16.0 - 8.0 - left_occupied - MIN_EDITOR_WIDTH)
+        .clamp(MIN_RIGHT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH);
+    desired.clamp(MIN_RIGHT_PANE_WIDTH, max_for_window)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaginationCacheKey {
     pub compile_revision: u64,
@@ -605,7 +628,7 @@ impl PrismApp {
             project,
             sidebar_open: true,
             sidebar_width: 280.0,
-            right_pane_width: 410.0,
+            right_pane_width: DEFAULT_RIGHT_PANE_WIDTH,
             sidebar_tab: SidebarTab::Files,
             outline_open: true,
             open_tabs: vec![OpenTab::File(main_file)],
@@ -1342,14 +1365,25 @@ impl PrismApp {
         let mx = f32::from(event.position.x);
         match splitter {
             SplitterKind::Left => {
-                let next = (mx - 10.0).clamp(200.0, 420.0);
+                let max_sidebar = (win_w
+                    - 16.0
+                    - 16.0
+                    - MIN_EDITOR_WIDTH
+                    - w.right_pane_width.max(MIN_RIGHT_PANE_WIDTH))
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                let next = (mx - 10.0).clamp(MIN_SIDEBAR_WIDTH, max_sidebar);
                 if (w.sidebar_width - next).abs() < 0.5 {
                     return;
                 }
                 w.sidebar_width = next;
             }
             SplitterKind::Right => {
-                let next = (win_w - mx - 10.0).clamp(300.0, 720.0);
+                let next = clamp_right_pane_width(
+                    win_w - mx - 10.0,
+                    win_w,
+                    w.sidebar_open,
+                    w.sidebar_width,
+                );
                 if (w.right_pane_width - next).abs() < 0.5 {
                     return;
                 }
@@ -1379,7 +1413,7 @@ impl Render for PrismApp {
 
         let overlay = match &self.screen {
             AppScreen::Dashboard => render_dashboard_overlays(self, cx),
-            AppScreen::Workspace(ws) => render_workspace_overlays(self, ws, cx),
+            AppScreen::Workspace(ws) => render_workspace_overlays(self, ws, window_width, cx),
         };
 
         let modal_el = render_modal(self, cx);
@@ -1603,4 +1637,33 @@ fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement
         .child(anim::slide_up_fade("modal-card-anim", 200, 14.0, card));
 
     Some(anim::fade_in("modal-backdrop-anim", 150, backdrop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_right_pane_width_respects_minimum_even_for_small_desired_or_narrow_window() {
+        assert_eq!(clamp_right_pane_width(200.0, 1440.0, true, 280.0), MIN_RIGHT_PANE_WIDTH);
+        assert_eq!(clamp_right_pane_width(300.0, 900.0, true, 280.0), MIN_RIGHT_PANE_WIDTH);
+    }
+
+    #[test]
+    fn clamp_right_pane_width_caps_to_max_on_wide_window() {
+        assert_eq!(
+            clamp_right_pane_width(900.0, 1920.0, true, 280.0),
+            MAX_RIGHT_PANE_WIDTH
+        );
+    }
+
+    #[test]
+    fn clamp_right_pane_width_caps_gracefully_against_window_width() {
+        assert_eq!(clamp_right_pane_width(720.0, 1000.0, false, 280.0), 656.0);
+    }
+
+    #[test]
+    fn default_right_pane_width_is_at_least_minimum() {
+        assert!(DEFAULT_RIGHT_PANE_WIDTH >= MIN_RIGHT_PANE_WIDTH);
+    }
 }

@@ -6,7 +6,10 @@ use gpui::{
 };
 
 use crate::anim;
-use crate::app::{ActiveMenu, ActiveModal, PrismApp, SplitterKind, WorkspaceState};
+use crate::app::{
+    ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PrismApp, SplitterKind,
+    WorkspaceState, clamp_right_pane_width,
+};
 use crate::assets::icon;
 use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
 use crate::components::pdf_preview::{PdfPreviewActions, PdfPreviewViewState, render_pdf_preview};
@@ -36,6 +39,12 @@ pub fn render_workspace(
     };
 
     let app_entity = cx.entity().clone();
+    let right_pane_width = clamp_right_pane_width(
+        ws.right_pane_width,
+        window_width,
+        ws.sidebar_open,
+        ws.sidebar_width,
+    );
 
     div()
         .size_full()
@@ -67,7 +76,7 @@ pub fn render_workspace(
             d.child(
                 div()
                     .flex_1()
-                    .min_w(px(320.0))
+                    .min_w(px(MIN_EDITOR_WIDTH))
                     .h_full()
                     .bg(color(BG_CODE))
                     .rounded(px(16.0))
@@ -255,8 +264,14 @@ pub fn render_workspace(
             ),
             180,
             div()
-                .when(ws.preview_fullscreen, |d| d.flex_1())
-                .when(!ws.preview_fullscreen, |d| d.w(px(ws.right_pane_width)))
+                .when(ws.preview_fullscreen, |d| {
+                    d.flex_1().min_w(px(MIN_RIGHT_PANE_WIDTH))
+                })
+                .when(!ws.preview_fullscreen, |d| {
+                    d.w(px(right_pane_width))
+                        .min_w(px(MIN_RIGHT_PANE_WIDTH))
+                        .flex_shrink_0()
+                })
                 .h_full()
                 .child(if ws.tools_open && !ws.preview_fullscreen {
                     let filter = ws.comment_filter;
@@ -381,9 +396,9 @@ pub fn render_workspace(
                     )
                 } else {
                     let preview_pane_width = if ws.preview_fullscreen {
-                        (window_width - 16.0).max(320.0)
+                        (window_width - 16.0).max(MIN_RIGHT_PANE_WIDTH)
                     } else {
-                        ws.right_pane_width
+                        right_pane_width
                     };
                     let search_q = ws.pdf_search_input.read(cx).text().to_string();
                     render_pdf_preview(
@@ -1425,9 +1440,16 @@ fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div
 pub fn render_workspace_overlays(
     app: &PrismApp,
     ws: &WorkspaceState,
+    window_width: f32,
     cx: &mut Context<PrismApp>,
 ) -> Option<AnyElement> {
     let menu = app.open_menu.as_ref()?;
+    let right_pane_width = clamp_right_pane_width(
+        ws.right_pane_width,
+        window_width,
+        ws.sidebar_open,
+        ws.sidebar_width,
+    );
     match menu {
         ActiveMenu::ProjectMenu => {
             let pid = ws.project.summary.id.clone();
@@ -1498,7 +1520,7 @@ pub fn render_workspace_overlays(
                     .absolute()
                     .when(ws.preview_fullscreen, |d| d.left(px(22.0)))
                     .when(!ws.preview_fullscreen, |d| {
-                        d.right(px((ws.right_pane_width - 230.0).max(16.0)))
+                        d.right(px((right_pane_width - 230.0).max(16.0)))
                     })
                     .w(px(228.0))
                     .p(px(6.0))

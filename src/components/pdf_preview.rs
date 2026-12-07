@@ -465,6 +465,7 @@ fn render_preview_toolbar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap(px(6.0))
                 .h(px(32.0))
                 .px(px(10.0))
@@ -489,6 +490,7 @@ fn render_preview_toolbar(
         .child(
             div()
                 .flex_1()
+                .min_w(px(8.0))
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
@@ -497,6 +499,7 @@ fn render_preview_toolbar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap(px(6.0))
                 .child(
                     div()
@@ -504,6 +507,7 @@ fn render_preview_toolbar(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .flex_shrink_0()
                         .gap(px(6.0))
                         .h(px(32.0))
                         .px(px(10.0))
