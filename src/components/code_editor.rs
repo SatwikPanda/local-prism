@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::time::Instant;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -85,6 +86,26 @@ pub enum CodeEditorEvent {
     CursorMoved,
 }
 
+pub const LENIS_LERP: f32 = 0.1;
+pub const SCROLL_SETTLE_EPSILON: f32 = 0.25;
+
+/// Advances a Lenis-style frame-rate-independent exponentially damped scroll step.
+/// Returns `(next_scroll_y, velocity_px_per_sec, settled)`.
+fn lenis_damp_step(current: f32, target: f32, dt_secs: f32) -> (f32, f32, bool) {
+    let dt = dt_secs.clamp(1.0 / 240.0, 0.05);
+    let diff = target - current;
+    if diff.abs() <= SCROLL_SETTLE_EPSILON {
+        return (target, 0.0, true);
+    }
+    let alpha = 1.0 - (1.0 - LENIS_LERP).powf(dt * 60.0);
+    let next = current + diff * alpha;
+    if (target - next).abs() <= SCROLL_SETTLE_EPSILON {
+        (target, (target - current) / dt, true)
+    } else {
+        (next, (next - current) / dt, false)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LineRange {
     start: usize,
@@ -104,6 +125,10 @@ pub struct LatexCodeEditor {
     undo_stack: VecDeque<(String, Range<usize>)>,
     redo_stack: Vec<(String, Range<usize>)>,
     scroll_y: f32,
+    target_scroll_y: f32,
+    scroll_velocity: f32,
+    last_scroll_frame: Option<Instant>,
+    scroll_frame_scheduled: bool,
     line_height: f32,
     font_size: f32,
     gutter_width: f32,
@@ -139,6 +164,10 @@ impl LatexCodeEditor {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             scroll_y: 0.0,
+            target_scroll_y: 0.0,
+            scroll_velocity: 0.0,
+            last_scroll_frame: None,
+            scroll_frame_scheduled: false,
             line_height: 22.0,
             font_size: 13.5,
             gutter_width: 48.0,
@@ -176,6 +205,9 @@ impl LatexCodeEditor {
         self.selection_reversed = false;
         self.marked_range = None;
         self.scroll_y = 0.0;
+        self.target_scroll_y = 0.0;
+        self.scroll_velocity = 0.0;
+        self.last_scroll_frame = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         cx.notify();
@@ -193,7 +225,7 @@ impl LatexCodeEditor {
             self.selected_range = lr.start..lr.start;
             self.selection_reversed = false;
             let target_y = (idx as f32 * self.line_height - 100.0).max(0.0);
-            self.scroll_y = target_y.min(self.max_scroll_y());
+            self.target_scroll_y = target_y.min(self.max_scroll_y());
             cx.emit(CodeEditorEvent::CursorMoved);
             cx.notify();
         }
@@ -209,7 +241,52 @@ impl LatexCodeEditor {
     }
 
     fn clamp_scroll(&mut self) {
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y());
+        let max_y = self.max_scroll_y();
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_y);
+    }
+
+    fn stop_smooth_scroll(&mut self) {
+        self.target_scroll_y = self.scroll_y;
+        self.scroll_velocity = 0.0;
+        self.last_scroll_frame = None;
+    }
+
+    fn schedule_smooth_scroll_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.scroll_frame_scheduled {
+            return;
+        }
+        self.scroll_frame_scheduled = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.scroll_frame_scheduled = false;
+                this.tick_smooth_scroll(window, cx);
+            });
+        });
+    }
+
+    fn tick_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let max_y = self.max_scroll_y();
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_y);
+        let now = Instant::now();
+        let dt = self
+            .last_scroll_frame
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_scroll_frame = Some(now);
+
+        let (next_y, velocity, settled) = lenis_damp_step(self.scroll_y, self.target_scroll_y, dt);
+        self.scroll_y = next_y.clamp(0.0, max_y);
+        self.scroll_velocity = velocity;
+        cx.notify();
+
+        if settled {
+            self.last_scroll_frame = None;
+            self.scroll_velocity = 0.0;
+        } else {
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
     }
 
     fn ensure_cursor_visible(&mut self) {
@@ -221,10 +298,10 @@ impl LatexCodeEditor {
             .map(|b| f32::from(b.size.height))
             .unwrap_or(500.0);
         let usable_h = (viewport_h - 140.0).max(self.line_height * 3.0);
-        if line_top < self.scroll_y {
-            self.scroll_y = line_top;
-        } else if line_bottom > self.scroll_y + usable_h {
-            self.scroll_y = line_bottom - usable_h;
+        if line_top < self.target_scroll_y {
+            self.target_scroll_y = line_top;
+        } else if line_bottom > self.target_scroll_y + usable_h {
+            self.target_scroll_y = line_bottom - usable_h;
         }
         self.clamp_scroll();
     }
@@ -551,6 +628,7 @@ impl LatexCodeEditor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        self.stop_smooth_scroll();
         self.is_selecting = true;
         let offset = self.offset_for_mouse_position(event.position);
         if event.modifiers.shift {
@@ -576,16 +654,19 @@ impl LatexCodeEditor {
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let delta_px = match event.delta {
             gpui::ScrollDelta::Lines(p) => -p.y * self.line_height * 2.5,
             gpui::ScrollDelta::Pixels(p) => -f32::from(p.y),
         };
-        let prev = self.scroll_y;
-        self.scroll_y = (self.scroll_y + delta_px).clamp(0.0, self.max_scroll_y());
-        if (self.scroll_y - prev).abs() > 0.01 {
+        self.target_scroll_y = (self.target_scroll_y + delta_px).clamp(0.0, self.max_scroll_y());
+        if (self.target_scroll_y - self.scroll_y).abs() > SCROLL_SETTLE_EPSILON {
+            if self.last_scroll_frame.is_none() {
+                self.last_scroll_frame = Some(Instant::now());
+            }
+            self.schedule_smooth_scroll_frame(window, cx);
             cx.notify();
         }
     }
@@ -1055,7 +1136,19 @@ impl Element for CodeEditorElement {
 }
 
 impl Render for LatexCodeEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_y = self.max_scroll_y();
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_y);
+        if !self.scroll_frame_scheduled
+            && (self.target_scroll_y - self.scroll_y).abs() > SCROLL_SETTLE_EPSILON
+        {
+            if self.last_scroll_frame.is_none() {
+                self.last_scroll_frame = Some(Instant::now());
+            }
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+
         div()
             .key_context("LatexCodeEditor")
             .track_focus(&self.focus_handle)
@@ -1227,5 +1320,43 @@ mod tests {
         let new_end = (ranges[1].end as isize + delta) as usize;
         apply_single_line_range_update(&mut ranges, 1, new_end, delta);
         assert_eq!(ranges, compute_line_ranges(&s));
+    }
+
+    #[test]
+    fn lenis_damp_step_is_framerate_independent() {
+        let (one_60hz, _, _) = lenis_damp_step(0.0, 200.0, 1.0 / 60.0);
+        let (half_1, _, _) = lenis_damp_step(0.0, 200.0, 1.0 / 120.0);
+        let (two_120hz, _, _) = lenis_damp_step(half_1, 200.0, 1.0 / 120.0);
+        assert!((one_60hz - two_120hz).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lenis_damp_step_converges_and_settles_both_directions() {
+        let mut y = 0.0f32;
+        let mut settled = false;
+        for _ in 0..120 {
+            let (next, _, done) = lenis_damp_step(y, 300.0, 1.0 / 60.0);
+            assert!(next >= y);
+            y = next;
+            if done {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(y, 300.0);
+
+        let mut settled_up = false;
+        for _ in 0..120 {
+            let (next, _, done) = lenis_damp_step(y, 0.0, 1.0 / 60.0);
+            assert!(next <= y);
+            y = next;
+            if done {
+                settled_up = true;
+                break;
+            }
+        }
+        assert!(settled_up);
+        assert_eq!(y, 0.0);
     }
 }

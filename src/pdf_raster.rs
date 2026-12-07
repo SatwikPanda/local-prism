@@ -1,0 +1,2846 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gpui::{App, RenderImage, Window};
+use image::{Frame, RgbaImage};
+
+use crate::blur::{GaussianPyramid, ProgressiveBlurConfig, build_page_gaussian_pyramid};
+use crate::latex::compiler::CompileResult;
+use crate::latex::parser::{ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, TableRow};
+use crate::models::{PageSize, PreviewLayout};
+use crate::theme::{BG_PREVIEW_SURROUND, N50, N200, N300, N600, N950};
+
+pub const RENDER_SUPERSAMPLE: u32 = 2;
+pub const PREWARM_ZOOM_PERCENTS: [u32; 4] = [75, 100, 150, 200];
+const MAX_CACHED_ZOOM_SNAPSHOTS: usize = 8;
+
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Quantizes `paper_w` to 16px buckets (`240..=1800`) so resize drags reuse cached snapshots cleanly.
+pub fn quantize_paper_width(paper_w: f32) -> u32 {
+    let clamped = paper_w.clamp(240.0, 1800.0);
+    (((clamped / 16.0).round() as u32) * 16).clamp(240, 1800)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewZoomKey {
+    pub compile_revision: u64,
+    pub page_size: PageSize,
+    pub rotation_deg: i32,
+    pub preview_layout: PreviewLayout,
+    pub paper_w_bucket: u32,
+    pub search_query: String,
+    pub search_match_idx: usize,
+    pub highlighted_heading: Option<String>,
+    pub blur_config_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedPageAsset {
+    pub logical_w: f32,
+    pub logical_h: f32,
+    pub sharp_image: Arc<RenderImage>,
+    pub blur_pyramid: GaussianPyramid,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedDocumentSnapshot {
+    pub id: u64,
+    pub key: PreviewZoomKey,
+    pub pages: Vec<RenderedPageAsset>,
+}
+
+/// Bounded LRU cache of multi-zoom rendered document snapshots + pre-computed blur pyramids.
+pub struct PreviewRenderCache {
+    entries: Vec<Arc<RenderedDocumentSnapshot>>,
+    pending_drop: Vec<Arc<RenderImage>>,
+}
+
+impl Default for PreviewRenderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewRenderCache {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            pending_drop: Vec::new(),
+        }
+    }
+
+    pub fn get(&self, key: &PreviewZoomKey) -> Option<Arc<RenderedDocumentSnapshot>> {
+        self.entries.iter().find(|e| &e.key == key).cloned()
+    }
+
+    /// Finds an exact match first, otherwise the closest cached zoom bucket for the same
+    /// document layout so zooming/resizing never flashes blank.
+    pub fn find_best_for_display(
+        &self,
+        desired: &PreviewZoomKey,
+    ) -> Option<Arc<RenderedDocumentSnapshot>> {
+        if let Some(exact) = self.get(desired) {
+            return Some(exact);
+        }
+
+        // Same compile revision + page geometry + search/highlight, closest paper_w_bucket
+        let same_doc = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.key.compile_revision == desired.compile_revision
+                    && e.key.page_size == desired.page_size
+                    && e.key.rotation_deg == desired.rotation_deg
+                    && e.key.preview_layout == desired.preview_layout
+                    && e.key.search_query == desired.search_query
+                    && e.key.highlighted_heading == desired.highlighted_heading
+            })
+            .min_by_key(|e| e.key.paper_w_bucket.abs_diff(desired.paper_w_bucket));
+        if let Some(found) = same_doc {
+            return Some(found.clone());
+        }
+
+        // Same layout (possibly slightly older compile_revision during live typing)
+        let same_layout = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.key.page_size == desired.page_size
+                    && e.key.rotation_deg == desired.rotation_deg
+                    && e.key.preview_layout == desired.preview_layout
+            });
+        same_layout
+            .cloned()
+            .or_else(|| self.entries.last().cloned())
+    }
+
+    pub fn insert(&mut self, snapshot: Arc<RenderedDocumentSnapshot>) {
+        let rev = snapshot.key.compile_revision;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let stale_rev = rev.saturating_sub(self.entries[i].key.compile_revision) > 1;
+            if self.entries[i].key == snapshot.key || stale_rev {
+                let removed = self.entries.remove(i);
+                for p in &removed.pages {
+                    self.pending_drop.push(p.sharp_image.clone());
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.entries.push(snapshot);
+        while self.entries.len() > MAX_CACHED_ZOOM_SNAPSHOTS {
+            let removed = self.entries.remove(0);
+            for p in &removed.pages {
+                self.pending_drop.push(p.sharp_image.clone());
+            }
+        }
+    }
+
+    pub fn drain_dropped_images(&mut self, window: &mut Window, cx: &mut App) {
+        for img in self.pending_drop.drain(..) {
+            cx.drop_image(img, Some(window));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RasterFontFamily {
+    Serif,
+    Mono,
+    Sans,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+struct StyledSpanRun {
+    text: String,
+    font_family: RasterFontFamily,
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+    rgb: u32,
+    bg_rgb: Option<u32>,
+    underline: bool,
+    strike: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PageDrawCmd {
+    FillRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rgb: u32,
+    },
+    StrokeRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rgb: u32,
+        thickness: f32,
+    },
+    HLine {
+        x0: f32,
+        x1: f32,
+        y: f32,
+        thickness: f32,
+        rgb: u32,
+    },
+    VLine {
+        x: f32,
+        y0: f32,
+        y1: f32,
+        thickness: f32,
+        rgb: u32,
+    },
+    TextLine {
+        x: f32,
+        y: f32,
+        runs: Vec<StyledSpanRun>,
+    },
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rgba: Arc<RgbaImage>,
+    },
+}
+
+struct SearchRasterState {
+    query_lower: String,
+    active_idx: usize,
+    seen: usize,
+}
+
+struct PageLayoutCtx<'a> {
+    project_dir: &'a Path,
+    doc_style: &'a DocStyle,
+    existing_images: &'a HashSet<String>,
+    highlighted_heading: Option<&'a str>,
+    search: &'a mut SearchRasterState,
+    measurer: &'a mut FontMeasurer,
+    image_cache: &'a mut HashMap<String, Arc<RgbaImage>>,
+}
+
+/// Renders all pages of a compiled document at `RENDER_SUPERSAMPLE`x HiDPI and builds each
+/// page's progressive Gaussian blur pyramid off-thread.
+pub fn render_document_snapshot(
+    project_dir: &Path,
+    compile: &CompileResult,
+    pages: &[Vec<DocBlock>],
+    key: PreviewZoomKey,
+    blur_config: &ProgressiveBlurConfig,
+) -> RenderedDocumentSnapshot {
+    let (raw_pt_w, raw_pt_h) = key.page_size.dimensions_pt();
+    let (pt_w, pt_h) = if key.rotation_deg % 180 == 0 {
+        (raw_pt_w, raw_pt_h)
+    } else {
+        (raw_pt_h, raw_pt_w)
+    };
+    let base_paper_w = (pt_w * 0.85).clamp(360.0, 820.0);
+    let aspect = pt_h / pt_w;
+    let paper_w = (key.paper_w_bucket as f32).max(240.0);
+    let scale = (paper_w / base_paper_w).clamp(0.42, 2.2);
+    let paper_min_h = paper_w * aspect;
+
+    let doc_style = &compile.doc.style;
+    let pad_x = ((doc_style.margin_left / pt_w) * paper_w).clamp(10.0, 72.0);
+    let pad_y = ((doc_style.margin_top / pt_h) * paper_min_h.max(200.0)).clamp(10.0, 72.0);
+
+    let total_pages = pages.len().max(1);
+    let show_page_footer = key.preview_layout == PreviewLayout::Segmented && total_pages > 1;
+    let query_lower = key.search_query.trim().to_ascii_lowercase();
+    let mut search_state = SearchRasterState {
+        query_lower,
+        active_idx: key.search_match_idx,
+        seen: 0,
+    };
+
+    let mut measurer = FontMeasurer::new();
+    let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
+    let mut rendered_pages = Vec::with_capacity(pages.len());
+
+    for (p_idx, page_blocks) in pages.iter().enumerate() {
+        let page_num = p_idx + 1;
+        let mut cmds: Vec<PageDrawCmd> = Vec::with_capacity(128);
+        let content_w = (paper_w - pad_x * 2.0).max(40.0);
+
+        let mut ctx = PageLayoutCtx {
+            project_dir,
+            doc_style,
+            existing_images: &compile.existing_images,
+            highlighted_heading: key.highlighted_heading.as_deref(),
+            search: &mut search_state,
+            measurer: &mut measurer,
+            image_cache: &mut image_cache,
+        };
+
+        let mut cur_y = pad_y;
+        let block_gap = 5.0 * scale;
+        for (idx, block) in page_blocks.iter().enumerate() {
+            if idx > 0 {
+                cur_y += block_gap;
+            }
+            cur_y = layout_doc_block(
+                &mut ctx,
+                block,
+                pad_x,
+                cur_y,
+                content_w,
+                scale,
+                false,
+                false,
+                0,
+                &mut cmds,
+            );
+        }
+
+        let paper_h = (cur_y + pad_y).max(paper_min_h);
+        let footer_h = if show_page_footer { 24.0 } else { 0.0 };
+        let logical_h = paper_h + footer_h;
+
+        let footer_label = if show_page_footer {
+            Some(format!("Page {page_num} of {total_pages}"))
+        } else {
+            None
+        };
+
+        let sharp_w = (paper_w * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
+        let sharp_h = (logical_h * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
+        let sharp_bgra = paint_page_bgra(
+            sharp_w,
+            sharp_h,
+            paper_w,
+            paper_h,
+            footer_label.as_deref(),
+            &cmds,
+            RENDER_SUPERSAMPLE as f32,
+        );
+
+        let blur_pyramid = build_page_gaussian_pyramid(
+            &sharp_bgra,
+            sharp_w,
+            sharp_h,
+            RENDER_SUPERSAMPLE,
+            BG_PREVIEW_SURROUND,
+            blur_config,
+        );
+
+        let img_buf = RgbaImage::from_raw(sharp_w as u32, sharp_h as u32, sharp_bgra)
+            .expect("sharp_bgra size matches sharp_w * sharp_h * 4");
+        let sharp_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
+
+        rendered_pages.push(RenderedPageAsset {
+            logical_w: paper_w,
+            logical_h,
+            sharp_image,
+            blur_pyramid,
+        });
+    }
+
+    RenderedDocumentSnapshot {
+        id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
+        key,
+        pages: rendered_pages,
+    }
+}
+
+fn span_size_scale(span: &InlineSpan) -> f32 {
+    match span {
+        InlineSpan::Run { size_scale, .. } | InlineSpan::Link { size_scale, .. } => *size_scale,
+        InlineSpan::Superscript(_) | InlineSpan::Subscript(_) => 0.78,
+        _ => 1.0,
+    }
+}
+
+fn split_spans_by_line(spans: &[InlineSpan]) -> Vec<Vec<InlineSpan>> {
+    let mut lines = Vec::new();
+    let mut cur = Vec::new();
+    for s in spans {
+        if matches!(s, InlineSpan::LineBreak) {
+            lines.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(s.clone());
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn spans_to_runs(
+    spans: &[InlineSpan],
+    font_family: RasterFontFamily,
+    font_size: f32,
+    base_rgb: u32,
+    force_bold: bool,
+    force_italic: bool,
+    hidelinks: bool,
+    search: &mut SearchRasterState,
+) -> Vec<StyledSpanRun> {
+    let mut raw_runs: Vec<StyledSpanRun> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Bold(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: true,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Italic(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: true,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::BoldItalic(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: true,
+                italic: true,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Run {
+                text,
+                bold,
+                italic,
+                small_caps,
+                size_scale,
+            } => {
+                let txt = if *small_caps {
+                    text.to_uppercase()
+                } else {
+                    text.clone()
+                };
+                raw_runs.push(StyledSpanRun {
+                    text: txt,
+                    font_family,
+                    font_size: (font_size * size_scale).clamp(6.0, 34.0),
+                    bold: *bold || force_bold,
+                    italic: *italic || force_italic,
+                    rgb: base_rgb,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                });
+            }
+            InlineSpan::Code(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family: RasterFontFamily::Mono,
+                font_size: (font_size * 0.92).clamp(6.0, 20.0),
+                bold: force_bold,
+                italic: false,
+                rgb: 0x1e293b,
+                bg_rgb: Some(0xedeef2),
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Underline(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: true,
+                strike: false,
+            }),
+            InlineSpan::Strikethrough(t) => raw_runs.push(StyledSpanRun {
+                text: t.clone(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: true,
+            }),
+            InlineSpan::SmallCaps(t) => raw_runs.push(StyledSpanRun {
+                text: t.to_uppercase(),
+                font_family,
+                font_size: (font_size * 0.92).clamp(6.0, 30.0),
+                bold: force_bold,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Link {
+                label, size_scale, ..
+            } => raw_runs.push(StyledSpanRun {
+                text: label.clone(),
+                font_family,
+                font_size: (font_size * size_scale).clamp(6.0, 34.0),
+                bold: force_bold,
+                italic: force_italic,
+                rgb: if hidelinks { base_rgb } else { 0x1d4ed8 },
+                bg_rgb: None,
+                underline: !hidelinks,
+                strike: false,
+            }),
+            InlineSpan::Math(m) => raw_runs.push(StyledSpanRun {
+                text: m.clone(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: true,
+                rgb: N950,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::Superscript(t) | InlineSpan::Subscript(t) => {
+                raw_runs.push(StyledSpanRun {
+                    text: t.clone(),
+                    font_family,
+                    font_size: (font_size * 0.78).clamp(5.5, 20.0),
+                    bold: force_bold,
+                    italic: force_italic,
+                    rgb: base_rgb,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                });
+            }
+            InlineSpan::LatexLogo => raw_runs.push(StyledSpanRun {
+                text: "LaTeX".to_string(),
+                font_family,
+                font_size,
+                bold: force_bold,
+                italic: force_italic,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+            InlineSpan::LineBreak => raw_runs.push(StyledSpanRun {
+                text: "\n".to_string(),
+                font_family,
+                font_size,
+                bold: false,
+                italic: false,
+                rgb: base_rgb,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }),
+        }
+    }
+
+    apply_search_to_runs(raw_runs, search)
+}
+
+fn apply_search_to_runs(
+    runs: Vec<StyledSpanRun>,
+    search: &mut SearchRasterState,
+) -> Vec<StyledSpanRun> {
+    if search.query_lower.is_empty() || runs.is_empty() {
+        return runs;
+    }
+
+    let full_text: String = runs.iter().map(|r| r.text.as_str()).collect();
+    let lower = full_text.to_ascii_lowercase();
+    let mut match_ranges: Vec<(usize, usize, bool)> = Vec::new();
+    for (start, slice) in lower.match_indices(&search.query_lower) {
+        let end = start + slice.len();
+        if start < end && full_text.is_char_boundary(start) && full_text.is_char_boundary(end) {
+            let active = search.seen == search.active_idx;
+            search.seen += 1;
+            match_ranges.push((start, end, active));
+        }
+    }
+    if match_ranges.is_empty() {
+        return runs;
+    }
+
+    let mut out = Vec::with_capacity(runs.len() + match_ranges.len() * 2);
+    let mut global_off = 0usize;
+    let mut mi = 0usize;
+
+    for run in runs {
+        let r_start = global_off;
+        let r_end = global_off + run.text.len();
+        global_off = r_end;
+        if run.text.is_empty() {
+            continue;
+        }
+
+        while mi < match_ranges.len() && match_ranges[mi].1 <= r_start {
+            mi += 1;
+        }
+
+        let mut cursor = r_start;
+        let mut scan_mi = mi;
+        while scan_mi < match_ranges.len() && match_ranges[scan_mi].0 < r_end {
+            let (ms, me, active) = match_ranges[scan_mi];
+            let overlap_s = ms.max(cursor);
+            let overlap_e = me.min(r_end);
+            if overlap_s > cursor {
+                let mut part = run.clone();
+                part.text = run.text[(cursor - r_start)..(overlap_s - r_start)].to_string();
+                out.push(part);
+            }
+            if overlap_e > overlap_s {
+                let mut part = run.clone();
+                part.text = run.text[(overlap_s - r_start)..(overlap_e - r_start)].to_string();
+                part.bg_rgb = Some(if active { 0xfb923c } else { 0xfef08a });
+                part.rgb = N950;
+                out.push(part);
+                cursor = overlap_e;
+            }
+            if me <= r_end {
+                scan_mi += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < r_end {
+            let mut part = run;
+            part.text = part.text[(cursor - r_start)..].to_string();
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Splits runs into word-wrapped visual lines fitting within `max_w`.
+fn wrap_runs_into_lines(
+    runs: &[StyledSpanRun],
+    max_w: f32,
+    measurer: &mut FontMeasurer,
+) -> Vec<(Vec<StyledSpanRun>, f32)> {
+    let max_w = max_w.max(24.0);
+    // Tokenize into words / spaces / newlines preserving styling
+    #[derive(Clone)]
+    struct Token {
+        run: StyledSpanRun,
+        width: f32,
+        is_newline: bool,
+        is_space: bool,
+    }
+
+    let mut tokens: Vec<Token> = Vec::new();
+    for run in runs {
+        let mut i = 0usize;
+        let bytes = run.text.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                let mut r = run.clone();
+                r.text = String::new();
+                tokens.push(Token {
+                    run: r,
+                    width: 0.0,
+                    is_newline: true,
+                    is_space: false,
+                });
+                i += 1;
+                continue;
+            }
+            let is_ws = bytes[i] == b' ' || bytes[i] == b'\t';
+            let start = i;
+            if is_ws {
+                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b'\t' && bytes[i] != b'\n'
+                {
+                    i += 1;
+                }
+            }
+            let slice = &run.text[start..i];
+            let w = measurer.measure_width(
+                slice,
+                run.font_family,
+                run.font_size,
+                run.bold,
+                run.italic,
+            );
+            let mut r = run.clone();
+            r.text = slice.to_string();
+            tokens.push(Token {
+                run: r,
+                width: w,
+                is_newline: false,
+                is_space: is_ws,
+            });
+        }
+    }
+
+    let mut lines: Vec<(Vec<StyledSpanRun>, f32)> = Vec::new();
+    let mut cur_runs: Vec<StyledSpanRun> = Vec::new();
+    let mut cur_w = 0.0f32;
+
+    for tok in tokens {
+        if tok.is_newline {
+            lines.push((std::mem::take(&mut cur_runs), cur_w));
+            cur_w = 0.0;
+            continue;
+        }
+        if tok.is_space && cur_runs.is_empty() {
+            continue;
+        }
+        if !tok.is_space && !cur_runs.is_empty() && cur_w + tok.width > max_w + 0.5 {
+            // Trim trailing whitespace on current line
+            while cur_runs
+                .last()
+                .map(|r| r.text.trim().is_empty())
+                .unwrap_or(false)
+            {
+                if let Some(removed) = cur_runs.pop() {
+                    let rw = measurer.measure_width(
+                        &removed.text,
+                        removed.font_family,
+                        removed.font_size,
+                        removed.bold,
+                        removed.italic,
+                    );
+                    cur_w = (cur_w - rw).max(0.0);
+                }
+            }
+            lines.push((std::mem::take(&mut cur_runs), cur_w));
+            cur_w = 0.0;
+        }
+
+        cur_w += tok.width;
+        if let Some(last) = cur_runs.last_mut()
+            && last.font_family == tok.run.font_family
+            && (last.font_size - tok.run.font_size).abs() < 0.05
+            && last.bold == tok.run.bold
+            && last.italic == tok.run.italic
+            && last.rgb == tok.run.rgb
+            && last.bg_rgb == tok.run.bg_rgb
+            && last.underline == tok.run.underline
+            && last.strike == tok.run.strike
+        {
+            last.text.push_str(&tok.run.text);
+        } else {
+            cur_runs.push(tok.run);
+        }
+    }
+    if !cur_runs.is_empty() || lines.is_empty() {
+        lines.push((cur_runs, cur_w));
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wrapped_lines(
+    runs: &[StyledSpanRun],
+    x: f32,
+    y: f32,
+    max_w: f32,
+    fallback_fs: f32,
+    line_height_mult: f32,
+    align: TextAlign,
+    measurer: &mut FontMeasurer,
+    cmds: &mut Vec<PageDrawCmd>,
+) -> f32 {
+    let wrapped = wrap_runs_into_lines(runs, max_w, measurer);
+    let mut cur_y = y;
+    for (line_runs, line_w) in wrapped {
+        let line_fs = line_runs
+            .iter()
+            .map(|r| r.font_size)
+            .fold(0.0f32, f32::max)
+            .max(fallback_fs);
+        let lx = match align {
+            TextAlign::Left => x,
+            TextAlign::Center => x + ((max_w - line_w) * 0.5).max(0.0),
+            TextAlign::Right => x + (max_w - line_w).max(0.0),
+        };
+        if !line_runs.is_empty() {
+            cmds.push(PageDrawCmd::TextLine {
+                x: lx,
+                y: cur_y,
+                runs: line_runs,
+            });
+        }
+        cur_y += line_fs * line_height_mult;
+    }
+    cur_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_doc_block(
+    ctx: &mut PageLayoutCtx<'_>,
+    block: &DocBlock,
+    x: f32,
+    y: f32,
+    avail_w: f32,
+    scale: f32,
+    force_italic: bool,
+    centered: bool,
+    depth: usize,
+    cmds: &mut Vec<PageDrawCmd>,
+) -> f32 {
+    if depth > 32 {
+        return y;
+    }
+    let body_fs = (ctx.doc_style.base_font_size * 0.92 * scale).clamp(6.8, 20.0);
+    let body_rgb = 0x1b1c1e;
+    let hidelinks = ctx.doc_style.hidelinks;
+
+    match block {
+        DocBlock::TitleBlock {
+            title,
+            author,
+            date,
+        } => {
+            let title_fs = (15.5 * scale).clamp(11.0, 32.0);
+            let sub_fs = (10.0 * scale).clamp(7.5, 20.0);
+            let mut cy = y + 6.0 * scale;
+            let title_runs = spans_to_runs(
+                title,
+                RasterFontFamily::Serif,
+                title_fs,
+                N950,
+                true,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+            cy = emit_wrapped_lines(
+                &title_runs,
+                x,
+                cy,
+                avail_w,
+                title_fs,
+                1.28,
+                TextAlign::Center,
+                ctx.measurer,
+                cmds,
+            );
+            if let Some(a) = author {
+                cy += 4.0 * scale;
+                let a_runs = spans_to_runs(
+                    a,
+                    RasterFontFamily::Serif,
+                    sub_fs,
+                    0x2d2f33,
+                    false,
+                    false,
+                    hidelinks,
+                    ctx.search,
+                );
+                cy = emit_wrapped_lines(
+                    &a_runs,
+                    x,
+                    cy,
+                    avail_w,
+                    sub_fs,
+                    1.32,
+                    TextAlign::Center,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            if let Some(d) = date {
+                cy += 4.0 * scale;
+                let d_fs = sub_fs * 0.92;
+                let d_runs = spans_to_runs(
+                    d,
+                    RasterFontFamily::Serif,
+                    d_fs,
+                    N600,
+                    false,
+                    false,
+                    hidelinks,
+                    ctx.search,
+                );
+                cy = emit_wrapped_lines(
+                    &d_runs,
+                    x,
+                    cy,
+                    avail_w,
+                    d_fs,
+                    1.32,
+                    TextAlign::Center,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            cy + 10.0 * scale
+        }
+        DocBlock::Centered(inner) => {
+            let mut cy = y;
+            for (idx, b) in inner.iter().enumerate() {
+                if idx > 0 {
+                    cy += 3.0 * scale;
+                }
+                cy = layout_doc_block(
+                    ctx,
+                    b,
+                    x,
+                    cy,
+                    avail_w,
+                    scale,
+                    force_italic,
+                    true,
+                    depth + 1,
+                    cmds,
+                );
+            }
+            cy
+        }
+        DocBlock::Abstract(inner) => {
+            let pad = 18.0 * scale;
+            let mut cy = y + 6.0 * scale;
+            let hdr = vec![StyledSpanRun {
+                text: "Abstract".to_string(),
+                font_family: RasterFontFamily::Serif,
+                font_size: body_fs * 0.98,
+                bold: true,
+                italic: false,
+                rgb: N950,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }];
+            cy = emit_wrapped_lines(
+                &hdr,
+                x + pad,
+                cy,
+                (avail_w - pad * 2.0).max(40.0),
+                body_fs * 0.98,
+                1.32,
+                TextAlign::Center,
+                ctx.measurer,
+                cmds,
+            );
+            cy += 5.0 * scale;
+            for (idx, b) in inner.iter().enumerate() {
+                if idx > 0 {
+                    cy += 5.0 * scale;
+                }
+                cy = layout_doc_block(
+                    ctx,
+                    b,
+                    x + pad,
+                    cy,
+                    (avail_w - pad * 2.0).max(40.0),
+                    scale * 0.95,
+                    false,
+                    false,
+                    depth + 1,
+                    cmds,
+                );
+            }
+            cy + 6.0 * scale
+        }
+        DocBlock::Heading {
+            title,
+            spans,
+            number,
+            level,
+            ..
+        } => {
+            let fs = match *level {
+                0 => (body_fs * 1.55).clamp(11.0, 30.0),
+                1 => (body_fs * 1.25).clamp(9.5, 24.0),
+                2 => (body_fs * 1.12).clamp(8.5, 22.0),
+                _ => (body_fs * 1.02).clamp(8.0, 20.0),
+            };
+            let is_highlighted = ctx
+                .highlighted_heading
+                .map(|h| h.trim_start_matches('*').eq_ignore_ascii_case(title.trim()))
+                .unwrap_or(false);
+
+            let mut display_spans = Vec::new();
+            if let Some(num) = number {
+                display_spans.push(InlineSpan::Text(format!("{num}  ")));
+            }
+            display_spans.extend(spans.iter().cloned());
+
+            let runs = spans_to_runs(
+                &display_spans,
+                RasterFontFamily::Serif,
+                fs,
+                N950,
+                true,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+
+            let cy_start = y + 4.0 * scale;
+            let text_x = if is_highlighted { x + 4.0 } else { x };
+            let text_w = if is_highlighted {
+                (avail_w - 8.0).max(20.0)
+            } else {
+                avail_w
+            };
+            let hl_idx = if is_highlighted {
+                let idx = cmds.len();
+                cmds.push(PageDrawCmd::FillRect {
+                    x,
+                    y: cy_start,
+                    w: avail_w,
+                    h: fs * 1.3,
+                    rgb: 0xfff4cc,
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
+            let mut cy = emit_wrapped_lines(
+                &runs,
+                text_x,
+                cy_start,
+                text_w,
+                fs,
+                1.28,
+                TextAlign::Left,
+                ctx.measurer,
+                cmds,
+            );
+            if let Some(idx) = hl_idx
+                && let PageDrawCmd::FillRect { h, .. } = &mut cmds[idx]
+            {
+                *h = (cy - cy_start).max(fs * 1.2);
+            }
+            if ctx.doc_style.section_has_rule && *level == 1 {
+                cy += 2.0 * scale;
+                cmds.push(PageDrawCmd::HLine {
+                    x0: x,
+                    x1: x + avail_w,
+                    y: cy,
+                    thickness: 1.0,
+                    rgb: N950,
+                });
+                cy += 1.5 * scale;
+            }
+            cy
+        }
+        DocBlock::Paragraph(spans) => {
+            let has_mixed_sizes = spans
+                .iter()
+                .any(|s| (span_size_scale(s) - 1.0).abs() > 0.01);
+            let align = if centered {
+                TextAlign::Center
+            } else {
+                TextAlign::Left
+            };
+
+            if has_mixed_sizes || centered {
+                let lines = split_spans_by_line(spans);
+                let mut cy = y;
+                for (idx, line_spans) in lines.iter().enumerate() {
+                    if idx > 0 {
+                        cy += 2.0 * scale;
+                    }
+                    let runs = spans_to_runs(
+                        line_spans,
+                        RasterFontFamily::Serif,
+                        body_fs,
+                        body_rgb,
+                        false,
+                        force_italic,
+                        hidelinks,
+                        ctx.search,
+                    );
+                    cy = emit_wrapped_lines(
+                        &runs,
+                        x,
+                        cy,
+                        avail_w,
+                        body_fs,
+                        1.32,
+                        align,
+                        ctx.measurer,
+                        cmds,
+                    );
+                }
+                cy
+            } else {
+                let runs = spans_to_runs(
+                    spans,
+                    RasterFontFamily::Serif,
+                    body_fs,
+                    body_rgb,
+                    false,
+                    force_italic,
+                    hidelinks,
+                    ctx.search,
+                );
+                emit_wrapped_lines(
+                    &runs,
+                    x,
+                    y,
+                    avail_w,
+                    body_fs,
+                    1.38,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                )
+            }
+        }
+        DocBlock::DisplayMath { lines, number } => {
+            let math_fs = body_fs * 1.05;
+            let mut cy = y + 4.0 * scale;
+            let num_reserve = if number.is_some() { 36.0 * scale } else { 0.0 };
+            let math_w = (avail_w - num_reserve).max(40.0);
+            let start_y = cy;
+            for (idx, line) in lines.iter().enumerate() {
+                if idx > 0 {
+                    cy += 2.0 * scale;
+                }
+                let runs = apply_search_to_runs(
+                    vec![StyledSpanRun {
+                        text: line.clone(),
+                        font_family: RasterFontFamily::Serif,
+                        font_size: math_fs,
+                        bold: false,
+                        italic: true,
+                        rgb: N950,
+                        bg_rgb: None,
+                        underline: false,
+                        strike: false,
+                    }],
+                    ctx.search,
+                );
+                cy = emit_wrapped_lines(
+                    &runs,
+                    x,
+                    cy,
+                    math_w,
+                    math_fs,
+                    1.32,
+                    TextAlign::Center,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            if let Some(num) = number {
+                let num_fs = body_fs * 0.95;
+                let mid_y = start_y + ((cy - start_y - num_fs * 1.2) * 0.5).max(0.0);
+                let num_run = vec![StyledSpanRun {
+                    text: format!("({num})"),
+                    font_family: RasterFontFamily::Serif,
+                    font_size: num_fs,
+                    bold: false,
+                    italic: false,
+                    rgb: N600,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                }];
+                let _ = emit_wrapped_lines(
+                    &num_run,
+                    x,
+                    mid_y,
+                    avail_w,
+                    num_fs,
+                    1.2,
+                    TextAlign::Right,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            cy + 4.0 * scale
+        }
+        DocBlock::List {
+            bullet,
+            compact,
+            indent_pt,
+            items,
+            ..
+        } => {
+            let pad_left = (indent_pt * 0.7 * scale).clamp(0.0, 28.0);
+            let item_gap = if *compact { 1.5 * scale } else { 3.5 * scale };
+            let mut cy = y;
+            for (item_idx, item) in items.iter().enumerate() {
+                if item_idx > 0 {
+                    cy += item_gap;
+                }
+                let item_x = x + pad_left;
+                let item_avail = (avail_w - pad_left).max(40.0);
+                let marker_gap = 5.0 * scale;
+
+                let marker_w = if let Some(lbl) = &item.label {
+                    let lbl_runs = spans_to_runs(
+                        lbl,
+                        RasterFontFamily::Serif,
+                        body_fs,
+                        body_rgb,
+                        true,
+                        false,
+                        hidelinks,
+                        ctx.search,
+                    );
+                    let w: f32 = lbl_runs
+                        .iter()
+                        .map(|r| {
+                            ctx.measurer.measure_width(
+                                &r.text,
+                                r.font_family,
+                                r.font_size,
+                                r.bold,
+                                r.italic,
+                            )
+                        })
+                        .sum();
+                    cmds.push(PageDrawCmd::TextLine {
+                        x: item_x,
+                        y: cy,
+                        runs: lbl_runs,
+                    });
+                    w + marker_gap
+                } else {
+                    let (marker_txt, min_w) = match bullet {
+                        ListBullet::None => (None, 0.0),
+                        ListBullet::Bullet => (Some("•".to_string()), 10.0 * scale),
+                        ListBullet::Dash => (Some("–".to_string()), 10.0 * scale),
+                        ListBullet::Asterisk => (Some("*".to_string()), 10.0 * scale),
+                        ListBullet::Numbered => {
+                            (Some(format!("{}.", item_idx + 1)), 14.0 * scale)
+                        }
+                        ListBullet::Custom(s) => (Some(s.clone()), 10.0 * scale),
+                    };
+                    if let Some(mtxt) = marker_txt {
+                        let mw = ctx
+                            .measurer
+                            .measure_width(&mtxt, RasterFontFamily::Serif, body_fs, false, false)
+                            .max(min_w);
+                        cmds.push(PageDrawCmd::TextLine {
+                            x: item_x,
+                            y: cy,
+                            runs: vec![StyledSpanRun {
+                                text: mtxt,
+                                font_family: RasterFontFamily::Serif,
+                                font_size: body_fs,
+                                bold: false,
+                                italic: false,
+                                rgb: body_rgb,
+                                bg_rgb: None,
+                                underline: false,
+                                strike: false,
+                            }],
+                        });
+                        mw + marker_gap
+                    } else {
+                        0.0
+                    }
+                };
+
+                let body_x = item_x + marker_w;
+                let body_w = (item_avail - marker_w).max(40.0);
+                let inner_gap = if *compact { 1.5 * scale } else { 3.0 * scale };
+                let mut iy = cy;
+                for (b_i, b) in item.blocks.iter().enumerate() {
+                    if b_i > 0 {
+                        iy += inner_gap;
+                    }
+                    iy = layout_doc_block(
+                        ctx,
+                        b,
+                        body_x,
+                        iy,
+                        body_w,
+                        scale,
+                        force_italic,
+                        false,
+                        depth + 1,
+                        cmds,
+                    );
+                }
+                cy = iy.max(cy + body_fs * 1.24);
+            }
+            cy
+        }
+        DocBlock::Quote(inner) => {
+            let pl = 12.0 * scale;
+            let pr = 8.0 * scale;
+            let py = 3.0 * scale;
+            let start_y = y;
+            let mut cy = y + py;
+            let inner_w = (avail_w - pl - pr).max(40.0);
+            for (idx, b) in inner.iter().enumerate() {
+                if idx > 0 {
+                    cy += 4.0 * scale;
+                }
+                cy = layout_doc_block(
+                    ctx,
+                    b,
+                    x + pl,
+                    cy,
+                    inner_w,
+                    scale,
+                    true,
+                    false,
+                    depth + 1,
+                    cmds,
+                );
+            }
+            let end_y = cy + py;
+            cmds.push(PageDrawCmd::VLine {
+                x,
+                y0: start_y,
+                y1: end_y,
+                thickness: 2.0,
+                rgb: N300,
+            });
+            end_y
+        }
+        DocBlock::Verbatim(raw) => {
+            let mono_fs = (body_fs * 0.88).clamp(6.5, 16.0);
+            let pad = 8.0 * scale;
+            let bg_idx = cmds.len();
+            cmds.push(PageDrawCmd::FillRect {
+                x,
+                y,
+                w: avail_w,
+                h: 20.0,
+                rgb: 0xf4f4f5,
+            });
+            let mut cy = y + pad;
+            let inner_w = (avail_w - pad * 2.0).max(40.0);
+            let runs = apply_search_to_runs(
+                vec![StyledSpanRun {
+                    text: raw.clone(),
+                    font_family: RasterFontFamily::Mono,
+                    font_size: mono_fs,
+                    bold: false,
+                    italic: false,
+                    rgb: 0x18181b,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                }],
+                ctx.search,
+            );
+            cy = emit_wrapped_lines(
+                &runs,
+                x + pad,
+                cy,
+                inner_w,
+                mono_fs,
+                1.5,
+                TextAlign::Left,
+                ctx.measurer,
+                cmds,
+            );
+            let total_h = (cy + pad - y).max(20.0);
+            if let PageDrawCmd::FillRect { h, .. } = &mut cmds[bg_idx] {
+                *h = total_h;
+            }
+            cmds.push(PageDrawCmd::StrokeRect {
+                x,
+                y,
+                w: avail_w,
+                h: total_h,
+                rgb: 0xe4e4e7,
+                thickness: 1.0,
+            });
+            y + total_h
+        }
+        DocBlock::Theorem {
+            kind,
+            number,
+            title,
+            italic_body,
+            qed,
+            blocks,
+        } => {
+            let mut header = kind.clone();
+            if let Some(n) = number {
+                header.push_str(&format!(" {n}"));
+            }
+            if let Some(t) = title
+                && !t.is_empty()
+            {
+                header.push_str(&format!(" ({t})"));
+            }
+            header.push('.');
+
+            let pl = 10.0 * scale;
+            let py = 4.0 * scale;
+            let start_y = y + 2.0 * scale;
+            let inner_w = (avail_w - pl).max(40.0);
+            let mut cy = start_y + py;
+            let hdr_runs = vec![StyledSpanRun {
+                text: header,
+                font_family: RasterFontFamily::Serif,
+                font_size: body_fs,
+                bold: true,
+                italic: false,
+                rgb: N950,
+                bg_rgb: None,
+                underline: false,
+                strike: false,
+            }];
+            cy = emit_wrapped_lines(
+                &hdr_runs,
+                x + pl,
+                cy,
+                inner_w,
+                body_fs,
+                1.3,
+                TextAlign::Left,
+                ctx.measurer,
+                cmds,
+            );
+            for b in blocks {
+                cy += 4.0 * scale;
+                cy = layout_doc_block(
+                    ctx,
+                    b,
+                    x + pl,
+                    cy,
+                    inner_w,
+                    scale,
+                    *italic_body,
+                    false,
+                    depth + 1,
+                    cmds,
+                );
+            }
+            if *qed {
+                cy += 4.0 * scale;
+                let qed_runs = vec![StyledSpanRun {
+                    text: "□".to_string(),
+                    font_family: RasterFontFamily::Serif,
+                    font_size: body_fs,
+                    bold: false,
+                    italic: false,
+                    rgb: N950,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                }];
+                cy = emit_wrapped_lines(
+                    &qed_runs,
+                    x + pl,
+                    cy,
+                    inner_w,
+                    body_fs,
+                    1.25,
+                    TextAlign::Right,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            let end_y = cy + py;
+            cmds.push(PageDrawCmd::VLine {
+                x,
+                y0: start_y,
+                y1: end_y,
+                thickness: 2.0,
+                rgb: N600,
+            });
+            end_y + 2.0 * scale
+        }
+        DocBlock::Table {
+            rows,
+            col_alignments,
+            has_vertical_borders,
+            spread_fill,
+        } => layout_table_block(
+            ctx,
+            rows,
+            col_alignments,
+            *has_vertical_borders,
+            *spread_fill,
+            x,
+            y,
+            avail_w,
+            scale,
+            body_fs,
+            cmds,
+        ),
+        DocBlock::Caption { label, spans } => {
+            let mut full = vec![InlineSpan::Bold(format!("{label}: "))];
+            full.extend(spans.iter().cloned());
+            let cap_fs = body_fs * 0.9;
+            let px_pad = 12.0 * scale;
+            let runs = spans_to_runs(
+                &full,
+                RasterFontFamily::Serif,
+                cap_fs,
+                N600,
+                false,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+            emit_wrapped_lines(
+                &runs,
+                x + px_pad,
+                y,
+                (avail_w - px_pad * 2.0).max(40.0),
+                cap_fs,
+                1.3,
+                TextAlign::Center,
+                ctx.measurer,
+                cmds,
+            )
+        }
+        DocBlock::Rule => {
+            let ry = y + 4.0 * scale;
+            cmds.push(PageDrawCmd::HLine {
+                x0: x,
+                x1: x + avail_w,
+                y: ry,
+                thickness: 1.0,
+                rgb: N300,
+            });
+            ry + 5.0 * scale
+        }
+        DocBlock::VSpace(pt) => y + (*pt * 0.7 * scale).clamp(1.0, 24.0),
+        DocBlock::MultiCols { cols, blocks } => {
+            let col_count = (*cols).max(1);
+            let gap = 14.0 * scale;
+            let col_w = ((avail_w - gap * (col_count - 1) as f32) / col_count as f32).max(40.0);
+            let split = blocks.len().div_ceil(col_count);
+            let mut max_y = y;
+            let mut offset = 0usize;
+            for c_idx in 0..col_count {
+                let end = (offset + split).min(blocks.len());
+                let slice = &blocks[offset..end];
+                offset = end;
+                let col_x = x + (c_idx as f32) * (col_w + gap);
+                let mut cy = y;
+                for (idx, b) in slice.iter().enumerate() {
+                    if idx > 0 {
+                        cy += 6.5 * scale;
+                    }
+                    cy = layout_doc_block(
+                        ctx,
+                        b,
+                        col_x,
+                        cy,
+                        col_w,
+                        scale,
+                        force_italic,
+                        false,
+                        depth + 1,
+                        cmds,
+                    );
+                }
+                max_y = max_y.max(cy);
+            }
+            max_y
+        }
+        DocBlock::MinipageRow(cols) => {
+            let col_count = cols.len().max(1);
+            let gap = 8.0 * scale;
+            let col_w = ((avail_w - gap * (col_count - 1) as f32) / col_count as f32).max(40.0);
+            let mut max_y = y;
+            for (c_idx, col_blocks) in cols.iter().enumerate() {
+                let col_x = x + (c_idx as f32) * (col_w + gap);
+                let mut cy = y;
+                for (idx, b) in col_blocks.iter().enumerate() {
+                    if idx > 0 {
+                        cy += 4.0 * scale;
+                    }
+                    cy = layout_doc_block(
+                        ctx,
+                        b,
+                        col_x,
+                        cy,
+                        col_w,
+                        scale,
+                        force_italic,
+                        false,
+                        depth + 1,
+                        cmds,
+                    );
+                }
+                max_y = max_y.max(cy);
+            }
+            max_y
+        }
+        DocBlock::Image { path } => {
+            if ctx.existing_images.contains(path) {
+                let full_path = ctx.project_dir.join(path);
+                let img_opt = if let Some(cached) = ctx.image_cache.get(path) {
+                    Some(cached.clone())
+                } else if let Ok(dyn_img) = image::open(&full_path) {
+                    let rgba = Arc::new(dyn_img.to_rgba8());
+                    ctx.image_cache.insert(path.clone(), rgba.clone());
+                    Some(rgba)
+                } else {
+                    None
+                };
+                if let Some(rgba) = img_opt {
+                    let max_w = avail_w.min(260.0 * scale);
+                    let max_h = 198.0 * scale;
+                    let iw = rgba.width().max(1) as f32;
+                    let ih = rgba.height().max(1) as f32;
+                    let fit = (max_w / iw).min(max_h / ih).min(1.0);
+                    let dw = (iw * fit).max(16.0);
+                    let dh = (ih * fit).max(16.0);
+                    let dx = x + ((avail_w - dw) * 0.5).max(0.0);
+                    cmds.push(PageDrawCmd::StrokeRect {
+                        x: dx,
+                        y,
+                        w: dw,
+                        h: dh,
+                        rgb: N200,
+                        thickness: 1.0,
+                    });
+                    cmds.push(PageDrawCmd::Image {
+                        x: dx,
+                        y,
+                        w: dw,
+                        h: dh,
+                        rgba,
+                    });
+                    return y + dh;
+                }
+            }
+            let txt_fs = body_fs * 0.85;
+            let h = txt_fs * 1.4 + 12.0;
+            cmds.push(PageDrawCmd::StrokeRect {
+                x,
+                y,
+                w: avail_w,
+                h,
+                rgb: N300,
+                thickness: 1.0,
+            });
+            cmds.push(PageDrawCmd::TextLine {
+                x: x + 8.0,
+                y: y + 6.0,
+                runs: vec![StyledSpanRun {
+                    text: format!("[Image: {path}]"),
+                    font_family: RasterFontFamily::Sans,
+                    font_size: txt_fs,
+                    bold: false,
+                    italic: false,
+                    rgb: N600,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                }],
+            });
+            y + h
+        }
+        DocBlock::TikzCd { rows, arrows, .. } => {
+            let fs = (7.8 * scale).clamp(6.0, 15.0);
+            if rows.is_empty() {
+                return emit_wrapped_lines(
+                    &[StyledSpanRun {
+                        text: "[tikzcd diagram]".to_string(),
+                        font_family: RasterFontFamily::Serif,
+                        font_size: fs,
+                        bold: false,
+                        italic: false,
+                        rgb: N600,
+                        bg_rgb: None,
+                        underline: false,
+                        strike: false,
+                    }],
+                    x + 4.0 * scale,
+                    y + 4.0 * scale,
+                    (avail_w - 8.0 * scale).max(20.0),
+                    fs,
+                    1.3,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+            let col_w = ((avail_w - 8.0 * scale) / max_cols as f32).max(20.0);
+            let mut cy = y + 4.0 * scale;
+            for (r_i, row) in rows.iter().enumerate() {
+                if r_i > 0 {
+                    cy += 3.0 * scale;
+                }
+                for c_i in 0..max_cols {
+                    let node_txt = row.get(c_i).map(String::as_str).unwrap_or("");
+                    let cell_arrows: Vec<String> = arrows
+                        .iter()
+                        .filter(|(ar, ac, _, _)| *ar == r_i && *ac == c_i)
+                        .map(|(_, _, dir, lbl)| {
+                            let glyph = match dir.trim() {
+                                "r" | "rr" => "→",
+                                "l" | "ll" => "←",
+                                "d" | "dd" => "↓",
+                                "u" | "uu" => "↑",
+                                "dr" | "drr" | "ddr" => "↘",
+                                "dl" | "dll" | "ddl" => "↙",
+                                "ur" | "urr" | "uur" => "↗",
+                                "ul" | "ull" | "uul" => "↖",
+                                _ => "→",
+                            };
+                            if lbl.is_empty() {
+                                glyph.to_string()
+                            } else {
+                                format!("{glyph}{lbl}")
+                            }
+                        })
+                        .collect();
+                    let label = if cell_arrows.is_empty() {
+                        node_txt.to_string()
+                    } else if node_txt.is_empty() {
+                        cell_arrows.join(" ")
+                    } else {
+                        format!("{node_txt} {}", cell_arrows.join(" "))
+                    };
+                    if !label.is_empty() {
+                        let _ = emit_wrapped_lines(
+                            &[StyledSpanRun {
+                                text: label,
+                                font_family: RasterFontFamily::Serif,
+                                font_size: fs,
+                                bold: false,
+                                italic: false,
+                                rgb: N950,
+                                bg_rgb: None,
+                                underline: false,
+                                strike: false,
+                            }],
+                            x + 4.0 * scale + c_i as f32 * col_w,
+                            cy,
+                            col_w,
+                            fs,
+                            1.25,
+                            TextAlign::Center,
+                            ctx.measurer,
+                            cmds,
+                        );
+                    }
+                }
+                cy += fs * 1.25;
+            }
+            cy + 4.0 * scale
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_table_block(
+    ctx: &mut PageLayoutCtx<'_>,
+    rows: &[TableRow],
+    col_alignments: &[ColAlign],
+    has_vertical_borders: bool,
+    spread_fill: bool,
+    x: f32,
+    y: f32,
+    avail_w: f32,
+    scale: f32,
+    body_fs: f32,
+    cmds: &mut Vec<PageDrawCmd>,
+) -> f32 {
+    let col_count = rows
+        .iter()
+        .map(|r| r.cells.len())
+        .max()
+        .unwrap_or(1)
+        .max(col_alignments.len())
+        .max(1);
+    let hidelinks = ctx.doc_style.hidelinks;
+
+    if spread_fill && !has_vertical_borders && col_count == 2 {
+        let mut cy = y;
+        let gap = 8.0 * scale;
+        for (idx, row) in rows.iter().enumerate() {
+            if idx > 0 {
+                cy += 1.5 * scale;
+            }
+            let left_spans = row.cells.first().cloned().unwrap_or_default();
+            let right_spans = row.cells.get(1).cloned().unwrap_or_default();
+
+            let right_runs = spans_to_runs(
+                &right_spans,
+                RasterFontFamily::Serif,
+                body_fs,
+                N950,
+                false,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+            let right_fs = right_runs
+                .iter()
+                .map(|r| r.font_size)
+                .fold(0.0f32, f32::max)
+                .max(body_fs * 0.78);
+            let right_w: f32 = right_runs
+                .iter()
+                .map(|r| {
+                    ctx.measurer.measure_width(
+                        &r.text,
+                        r.font_family,
+                        r.font_size,
+                        r.bold,
+                        r.italic,
+                    )
+                })
+                .sum();
+            let left_runs = spans_to_runs(
+                &left_spans,
+                RasterFontFamily::Serif,
+                body_fs,
+                N950,
+                false,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+            let left_fs = left_runs
+                .iter()
+                .map(|r| r.font_size)
+                .fold(0.0f32, f32::max)
+                .max(body_fs * 0.78);
+            let left_max_w = (avail_w - right_w - gap).max(40.0);
+            let next_left_y = emit_wrapped_lines(
+                &left_runs,
+                x,
+                cy,
+                left_max_w,
+                left_fs,
+                1.28,
+                TextAlign::Left,
+                ctx.measurer,
+                cmds,
+            );
+            let right_y = cy + (left_fs - right_fs).max(0.0) * 0.25;
+            if !right_runs.is_empty() {
+                cmds.push(PageDrawCmd::TextLine {
+                    x: x + (avail_w - right_w).max(0.0),
+                    y: right_y,
+                    runs: right_runs,
+                });
+            }
+            cy = next_left_y.max(right_y + right_fs * 1.28);
+        }
+        return cy;
+    }
+
+    let start_y = y + 4.0 * scale;
+    let mut cy = start_y;
+    let col_w = (avail_w / col_count as f32).max(20.0);
+    let cell_px = 5.0 * scale;
+    let cell_py = 3.5 * scale;
+    let cell_fs = body_fs * 0.9;
+
+    for (r_i, row) in rows.iter().enumerate() {
+        if row.top_rule || (r_i == 0 && has_vertical_borders) {
+            cmds.push(PageDrawCmd::HLine {
+                x0: x,
+                x1: x + avail_w,
+                y: cy,
+                thickness: 1.0,
+                rgb: N950,
+            });
+        }
+        let mut row_bottom = cy + cell_py * 2.0 + cell_fs * 1.25;
+        for c_i in 0..col_count {
+            let cell_spans = row.cells.get(c_i).cloned().unwrap_or_default();
+            let align = match col_alignments.get(c_i).copied().unwrap_or(ColAlign::Center) {
+                ColAlign::Left => TextAlign::Left,
+                ColAlign::Center => TextAlign::Center,
+                ColAlign::Right => TextAlign::Right,
+            };
+            let runs = spans_to_runs(
+                &cell_spans,
+                RasterFontFamily::Serif,
+                cell_fs,
+                N950,
+                false,
+                false,
+                hidelinks,
+                ctx.search,
+            );
+            let cx = x + c_i as f32 * col_w;
+            let cell_end = emit_wrapped_lines(
+                &runs,
+                cx + cell_px,
+                cy + cell_py,
+                (col_w - cell_px * 2.0).max(12.0),
+                cell_fs,
+                1.25,
+                align,
+                ctx.measurer,
+                cmds,
+            );
+            row_bottom = row_bottom.max(cell_end + cell_py);
+        }
+        if has_vertical_borders {
+            for c_i in 0..=col_count {
+                let vx = x + c_i as f32 * col_w;
+                cmds.push(PageDrawCmd::VLine {
+                    x: vx,
+                    y0: cy,
+                    y1: row_bottom,
+                    thickness: 1.0,
+                    rgb: N950,
+                });
+            }
+        }
+        if row.bottom_rule {
+            cmds.push(PageDrawCmd::HLine {
+                x0: x,
+                x1: x + avail_w,
+                y: row_bottom,
+                thickness: 1.0,
+                rgb: N950,
+            });
+        }
+        cy = row_bottom;
+    }
+
+    cy + 4.0 * scale
+}
+
+fn fill_bgra_rect(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgb: u32,
+) {
+    let cx0 = x0.max(0) as usize;
+    let cy0 = y0.max(0) as usize;
+    let cx1 = (x1.max(0) as usize).min(buf_w);
+    let cy1 = (y1.max(0) as usize).min(buf_h);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    let b = (rgb & 0xff) as u8;
+    let g = ((rgb >> 8) & 0xff) as u8;
+    let r = ((rgb >> 16) & 0xff) as u8;
+    let px = [b, g, r, 255u8];
+    for y in cy0..cy1 {
+        let row = &mut buf[y * buf_w * 4..(y + 1) * buf_w * 4];
+        for x in cx0..cx1 {
+            row[x * 4..x * 4 + 4].copy_from_slice(&px);
+        }
+    }
+}
+
+fn stroke_bgra_rect(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgb: u32,
+    thickness: i32,
+) {
+    let t = thickness.max(1);
+    fill_bgra_rect(buf, buf_w, buf_h, x0, y0, x1, y0 + t, rgb);
+    fill_bgra_rect(buf, buf_w, buf_h, x0, y1 - t, x1, y1, rgb);
+    fill_bgra_rect(buf, buf_w, buf_h, x0, y0, x0 + t, y1, rgb);
+    fill_bgra_rect(buf, buf_w, buf_h, x1 - t, y0, x1, y1, rgb);
+}
+
+fn blit_rgba_image_into_bgra(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    dx: i32,
+    dy: i32,
+    dw: u32,
+    dh: u32,
+    src: &RgbaImage,
+) {
+    if dw == 0 || dh == 0 {
+        return;
+    }
+    let resized = image::imageops::resize(src, dw, dh, image::imageops::FilterType::Triangle);
+    for sy in 0..dh as i32 {
+        let py = dy + sy;
+        if py < 0 || py >= buf_h as i32 {
+            continue;
+        }
+        for sx in 0..dw as i32 {
+            let px = dx + sx;
+            if px < 0 || px >= buf_w as i32 {
+                continue;
+            }
+            let sp = resized.get_pixel(sx as u32, sy as u32).0;
+            let a = sp[3] as f32 / 255.0;
+            let di = (py as usize * buf_w + px as usize) * 4;
+            if a >= 0.999 {
+                buf[di] = sp[2];
+                buf[di + 1] = sp[1];
+                buf[di + 2] = sp[0];
+                buf[di + 3] = 255;
+            } else if a > 0.004 {
+                let inv = 1.0 - a;
+                buf[di] = (buf[di] as f32 * inv + sp[2] as f32 * a).round() as u8;
+                buf[di + 1] = (buf[di + 1] as f32 * inv + sp[1] as f32 * a).round() as u8;
+                buf[di + 2] = (buf[di + 2] as f32 * inv + sp[0] as f32 * a).round() as u8;
+                buf[di + 3] = 255;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_page_bgra(
+    sharp_w: usize,
+    sharp_h: usize,
+    paper_w: f32,
+    paper_h: f32,
+    footer_label: Option<&str>,
+    cmds: &[PageDrawCmd],
+    ss: f32,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; sharp_w * sharp_h * 4];
+    fill_bgra_rect(
+        &mut buf,
+        sharp_w,
+        sharp_h,
+        0,
+        0,
+        sharp_w as i32,
+        sharp_h as i32,
+        BG_PREVIEW_SURROUND,
+    );
+
+    let sheet_w_px = (paper_w * ss).round() as i32;
+    let sheet_h_px = (paper_h * ss).round() as i32;
+    fill_bgra_rect(&mut buf, sharp_w, sharp_h, 0, 0, sheet_w_px, sheet_h_px, N50);
+
+    for cmd in cmds {
+        match cmd {
+            PageDrawCmd::FillRect { x, y, w, h, rgb } => {
+                fill_bgra_rect(
+                    &mut buf,
+                    sharp_w,
+                    sharp_h,
+                    (*x * ss).round() as i32,
+                    (*y * ss).round() as i32,
+                    ((*x + *w) * ss).round() as i32,
+                    ((*y + *h) * ss).round() as i32,
+                    *rgb,
+                );
+            }
+            PageDrawCmd::StrokeRect {
+                x,
+                y,
+                w,
+                h,
+                rgb,
+                thickness,
+            } => {
+                stroke_bgra_rect(
+                    &mut buf,
+                    sharp_w,
+                    sharp_h,
+                    (*x * ss).round() as i32,
+                    (*y * ss).round() as i32,
+                    ((*x + *w) * ss).round() as i32,
+                    ((*y + *h) * ss).round() as i32,
+                    *rgb,
+                    (*thickness * ss).round() as i32,
+                );
+            }
+            PageDrawCmd::HLine {
+                x0,
+                x1,
+                y,
+                thickness,
+                rgb,
+            } => {
+                let py = (*y * ss).round() as i32;
+                let th = (*thickness * ss).round().max(1.0) as i32;
+                fill_bgra_rect(
+                    &mut buf,
+                    sharp_w,
+                    sharp_h,
+                    (*x0 * ss).round() as i32,
+                    py,
+                    (*x1 * ss).round() as i32,
+                    py + th,
+                    *rgb,
+                );
+            }
+            PageDrawCmd::VLine {
+                x,
+                y0,
+                y1,
+                thickness,
+                rgb,
+            } => {
+                let px = (*x * ss).round() as i32;
+                let th = (*thickness * ss).round().max(1.0) as i32;
+                fill_bgra_rect(
+                    &mut buf,
+                    sharp_w,
+                    sharp_h,
+                    px,
+                    (*y0 * ss).round() as i32,
+                    px + th,
+                    (*y1 * ss).round() as i32,
+                    *rgb,
+                );
+            }
+            PageDrawCmd::Image { x, y, w, h, rgba } => {
+                blit_rgba_image_into_bgra(
+                    &mut buf,
+                    sharp_w,
+                    sharp_h,
+                    (*x * ss).round() as i32,
+                    (*y * ss).round() as i32,
+                    (*w * ss).round().max(1.0) as u32,
+                    (*h * ss).round().max(1.0) as u32,
+                    rgba,
+                );
+            }
+            PageDrawCmd::TextLine { .. } => {}
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    win32_raster::paint_text_lines_into_bgra(
+        &mut buf,
+        sharp_w,
+        sharp_h,
+        paper_w,
+        paper_h,
+        footer_label,
+        cmds,
+        ss,
+    );
+
+    // Ensure opaque alpha across the entire rendered page tile
+    for px in buf.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    buf
+}
+
+#[cfg(target_os = "windows")]
+type FontMeasurer = win32_raster::Win32FontMeasurer;
+
+#[cfg(not(target_os = "windows"))]
+struct FontMeasurer;
+
+#[cfg(not(target_os = "windows"))]
+impl FontMeasurer {
+    fn new() -> Self {
+        Self
+    }
+    fn measure_width(
+        &mut self,
+        text: &str,
+        font_family: RasterFontFamily,
+        font_size: f32,
+        bold: bool,
+        _italic: bool,
+    ) -> f32 {
+        let factor = match font_family {
+            RasterFontFamily::Mono => 0.60,
+            RasterFontFamily::Serif => {
+                if bold {
+                    0.50
+                } else {
+                    0.46
+                }
+            }
+            RasterFontFamily::Sans => 0.48,
+        };
+        text.chars().count() as f32 * font_size * factor
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_raster {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use super::{PageDrawCmd, RasterFontFamily};
+    use crate::theme::N450;
+
+    type Hdc = *mut c_void;
+    type Hbitmap = *mut c_void;
+    type Hfont = *mut c_void;
+    type Hgdiobj = *mut c_void;
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+    const TRANSPARENT: i32 = 1;
+    const FW_NORMAL: i32 = 400;
+    const FW_BOLD: i32 = 700;
+    const DEFAULT_CHARSET: u32 = 1;
+    const OUT_DEFAULT_PRECIS: u32 = 0;
+    const CLIP_DEFAULT_PRECIS: u32 = 0;
+    const CLEARTYPE_QUALITY: u32 = 5;
+    const ANTIALIASED_QUALITY: u32 = 4;
+    const DEFAULT_PITCH: u32 = 0;
+    const DT_CENTER: u32 = 0x0001;
+    const DT_NOPREFIX: u32 = 0x0800;
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> i32;
+        fn CreateDIBSection(
+            hdc: Hdc,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(ho: Hgdiobj) -> i32;
+        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> Hfont;
+        fn GetTextExtentPoint32W(
+            hdc: Hdc,
+            lp_string: *const u16,
+            c: i32,
+            psize: *mut Size,
+        ) -> i32;
+        fn TextOutW(hdc: Hdc, x: i32, y: i32, lp_string: *const u16, c: i32) -> i32;
+        fn GdiFlush() -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DrawTextW(
+            hdc: Hdc,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
+    }
+
+    fn rgb_to_colorref(rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        r | (g << 8) | (b << 16)
+    }
+
+    fn font_face_utf16(family: RasterFontFamily) -> &'static [u16] {
+        const GEORGIA: &[u16] = &[71, 101, 111, 114, 103, 105, 97, 0];
+        const CONSOLAS: &[u16] = &[67, 111, 110, 115, 111, 108, 97, 115, 0];
+        const SEGOE_UI: &[u16] = &[83, 101, 103, 111, 101, 32, 85, 73, 0];
+        match family {
+            RasterFontFamily::Serif => GEORGIA,
+            RasterFontFamily::Mono => CONSOLAS,
+            RasterFontFamily::Sans => SEGOE_UI,
+        }
+    }
+
+    struct FontCache {
+        fonts: HashMap<(RasterFontFamily, i32, bool, bool), Hfont>,
+    }
+
+    impl FontCache {
+        fn new() -> Self {
+            Self {
+                fonts: HashMap::new(),
+            }
+        }
+
+        fn get_or_create(
+            &mut self,
+            family: RasterFontFamily,
+            px_height: i32,
+            bold: bool,
+            italic: bool,
+            quality: u32,
+        ) -> Hfont {
+            let key = (family, px_height, bold, italic);
+            if let Some(&hf) = self.fonts.get(&key) {
+                return hf;
+            }
+            let face = font_face_utf16(family);
+            let hf = unsafe {
+                CreateFontW(
+                    -px_height.max(4),
+                    0,
+                    0,
+                    0,
+                    if bold { FW_BOLD } else { FW_NORMAL },
+                    u32::from(italic),
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    quality,
+                    DEFAULT_PITCH,
+                    face.as_ptr(),
+                )
+            };
+            self.fonts.insert(key, hf);
+            hf
+        }
+    }
+
+    impl Drop for FontCache {
+        fn drop(&mut self) {
+            for (_, hf) in self.fonts.drain() {
+                if !hf.is_null() {
+                    unsafe {
+                        DeleteObject(hf);
+                    }
+                }
+            }
+        }
+    }
+
+    pub struct Win32FontMeasurer {
+        hdc: Hdc,
+        cache: FontCache,
+    }
+
+    impl Win32FontMeasurer {
+        pub fn new() -> Self {
+            let hdc = unsafe { CreateCompatibleDC(null_mut()) };
+            Self {
+                hdc,
+                cache: FontCache::new(),
+            }
+        }
+
+        pub fn measure_width(
+            &mut self,
+            text: &str,
+            font_family: RasterFontFamily,
+            font_size: f32,
+            bold: bool,
+            italic: bool,
+        ) -> f32 {
+            if text.is_empty() {
+                return 0.0;
+            }
+            if self.hdc.is_null() {
+                return text.chars().count() as f32 * font_size * 0.48;
+            }
+            // Measure at 4x scale for subpixel precision
+            let measure_scale = 4.0f32;
+            let px_h = (font_size * measure_scale).round().max(8.0) as i32;
+            let hf = self
+                .cache
+                .get_or_create(font_family, px_h, bold, italic, ANTIALIASED_QUALITY);
+            if hf.is_null() {
+                return text.chars().count() as f32 * font_size * 0.48;
+            }
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let mut sz = Size { cx: 0, cy: 0 };
+            unsafe {
+                let old = SelectObject(self.hdc, hf);
+                GetTextExtentPoint32W(self.hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+                SelectObject(self.hdc, old);
+            }
+            (sz.cx as f32) / measure_scale
+        }
+    }
+
+    impl Drop for Win32FontMeasurer {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe {
+                    DeleteDC(self.hdc);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_text_lines_into_bgra(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        paper_w: f32,
+        paper_h: f32,
+        footer_label: Option<&str>,
+        cmds: &[PageDrawCmd],
+        ss: f32,
+    ) {
+        let has_text = footer_label.is_some()
+            || cmds
+                .iter()
+                .any(|c| matches!(c, PageDrawCmd::TextLine { .. }));
+        if !has_text || w == 0 || h == 0 {
+            return;
+        }
+
+        unsafe {
+            let hdc = CreateCompatibleDC(null_mut());
+            if hdc.is_null() {
+                return;
+            }
+
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if hbmp.is_null() || bits.is_null() {
+                DeleteDC(hdc);
+                return;
+            }
+
+            let old_bmp = SelectObject(hdc, hbmp);
+            let dib_slice = std::slice::from_raw_parts_mut(bits as *mut u8, buf.len());
+            dib_slice.copy_from_slice(buf);
+
+            SetBkMode(hdc, TRANSPARENT);
+            let mut font_cache = FontCache::new();
+
+            for cmd in cmds {
+                let PageDrawCmd::TextLine { x, y, runs } = cmd else {
+                    continue;
+                };
+                let mut cur_x = (*x * ss).round() as i32;
+                let line_y = (*y * ss).round() as i32;
+
+                for run in runs {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let px_h = (run.font_size * ss).round().max(6.0) as i32;
+                    let hf = font_cache.get_or_create(
+                        run.font_family,
+                        px_h,
+                        run.bold,
+                        run.italic,
+                        CLEARTYPE_QUALITY,
+                    );
+                    if hf.is_null() {
+                        continue;
+                    }
+                    let old_font = SelectObject(hdc, hf);
+                    let utf16: Vec<u16> = run.text.encode_utf16().collect();
+                    let mut sz = Size { cx: 0, cy: 0 };
+                    GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+
+                    if let Some(bg) = run.bg_rgb {
+                        super::fill_bgra_rect(
+                            dib_slice,
+                            w,
+                            h,
+                            cur_x - 2,
+                            line_y,
+                            cur_x + sz.cx + 2,
+                            line_y + (run.font_size * ss * 1.2).round() as i32,
+                            bg,
+                        );
+                    }
+
+                    SetTextColor(hdc, rgb_to_colorref(run.rgb));
+                    TextOutW(hdc, cur_x, line_y, utf16.as_ptr(), utf16.len() as i32);
+
+                    if run.underline {
+                        let uy = line_y + (run.font_size * ss * 1.05).round() as i32;
+                        super::fill_bgra_rect(
+                            dib_slice,
+                            w,
+                            h,
+                            cur_x,
+                            uy,
+                            cur_x + sz.cx,
+                            uy + ss.round().max(1.0) as i32,
+                            run.rgb,
+                        );
+                    }
+                    if run.strike {
+                        let sy = line_y + (run.font_size * ss * 0.58).round() as i32;
+                        super::fill_bgra_rect(
+                            dib_slice,
+                            w,
+                            h,
+                            cur_x,
+                            sy,
+                            cur_x + sz.cx,
+                            sy + ss.round().max(1.0) as i32,
+                            run.rgb,
+                        );
+                    }
+
+                    SelectObject(hdc, old_font);
+                    cur_x += sz.cx;
+                }
+            }
+
+            if let Some(label) = footer_label {
+                let px_h = (11.0 * ss).round() as i32;
+                let hf = font_cache.get_or_create(
+                    RasterFontFamily::Sans,
+                    px_h,
+                    false,
+                    false,
+                    CLEARTYPE_QUALITY,
+                );
+                if !hf.is_null() {
+                    let old_font = SelectObject(hdc, hf);
+                    SetTextColor(hdc, rgb_to_colorref(N450));
+                    let mut rect = Rect {
+                        left: 0,
+                        top: ((paper_h + 6.0) * ss).round() as i32,
+                        right: (paper_w * ss).round() as i32,
+                        bottom: ((paper_h + 24.0) * ss).round() as i32,
+                    };
+                    let utf16: Vec<u16> = label.encode_utf16().collect();
+                    DrawTextW(
+                        hdc,
+                        utf16.as_ptr(),
+                        utf16.len() as i32,
+                        &mut rect,
+                        DT_CENTER | DT_NOPREFIX,
+                    );
+                    SelectObject(hdc, old_font);
+                }
+            }
+
+            GdiFlush();
+            buf.copy_from_slice(dib_slice);
+            SelectObject(hdc, old_bmp);
+            DeleteObject(hbmp);
+            DeleteDC(hdc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blur::{PagePlacement, composite_progressive_blur_strip};
+    use crate::latex::compiler::compile_project;
+    use crate::models::TexEngine;
+
+    #[test]
+    fn render_document_snapshot_produces_hidpi_page_and_pyramid() {
+        let tex = r"\documentclass{article}
+\begin{document}
+\section{Summary}
+Hello world from \textbf{Prism} local preview!
+\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let pages = vec![compile.doc.blocks.clone()];
+        let snap = render_document_snapshot(Path::new("."), &compile, &pages, key, &cfg);
+        assert_eq!(snap.pages.len(), 1);
+        let p0 = &snap.pages[0];
+        assert_eq!(p0.logical_w, 512.0);
+        assert!(p0.logical_h > 600.0);
+        assert_eq!(p0.blur_pyramid.content_w, 512);
+        assert_eq!(p0.blur_pyramid.levels.len(), cfg.pyramid_levels);
+    }
+
+    #[test]
+    fn preview_render_cache_stores_multiple_zooms_and_finds_closest_fallback() {
+        let tex = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let pages = vec![compile.doc.blocks.clone()];
+        let mut cache = PreviewRenderCache::new();
+
+        for w in [384u32, 512u32, 768u32] {
+            let key = PreviewZoomKey {
+                compile_revision: 1,
+                page_size: PageSize::Letter,
+                rotation_deg: 0,
+                preview_layout: PreviewLayout::Segmented,
+                paper_w_bucket: w,
+                search_query: String::new(),
+                search_match_idx: 0,
+                highlighted_heading: None,
+                blur_config_hash: cfg.config_hash(),
+            };
+            let snap = Arc::new(render_document_snapshot(
+                Path::new("."),
+                &compile,
+                &pages,
+                key,
+                &cfg,
+            ));
+            cache.insert(snap);
+        }
+
+        let desired = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 544,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let best = cache.find_best_for_display(&desired).unwrap();
+        assert_eq!(best.key.paper_w_bucket, 512);
+    }
+
+    #[test]
+    fn composite_blur_from_rendered_page_is_smooth_and_progressive() {
+        let tex = "\\documentclass{article}\n\\begin{document}\n\\section{Test}\nSome crisp text on page one.\n\\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 400,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key,
+            &cfg,
+        );
+        let pyramids: Vec<&GaussianPyramid> =
+            snap.pages.iter().map(|p| &p.blur_pyramid).collect();
+        let placements = [PagePlacement {
+            page_index: 0,
+            bounds: [16.0, 20.0, snap.pages[0].logical_w, snap.pages[0].logical_h],
+        }];
+        let (ow, oh, strip) = composite_progressive_blur_strip(
+            [0.0, 200.0, 432.0, cfg.height_px],
+            &placements,
+            &pyramids,
+            BG_PREVIEW_SURROUND,
+            &cfg,
+        );
+        assert_eq!(ow, 432);
+        assert_eq!(oh, cfg.height_px as usize);
+        assert_eq!(strip[3], 0);
+        assert_eq!(strip[(oh - 1) * ow * 4 + 3], 255);
+    }
+
+    #[test]
+    fn huge_smallcaps_title_is_not_double_scaled_or_overlapping() {
+        let tex = r"\documentclass{article}
+\begin{document}
+\begin{center}
+{\Huge \scshape Satwik Kumar Panda} \\ \vspace{4pt}
+\small Bhubaneswar, Odisha, India
+\end{center}
+\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let mut measurer = FontMeasurer::new();
+        let mut image_cache = HashMap::new();
+        let mut search = SearchRasterState {
+            query_lower: String::new(),
+            active_idx: 0,
+            seen: 0,
+        };
+        let mut ctx = PageLayoutCtx {
+            project_dir: Path::new("."),
+            doc_style: &compile.doc.style,
+            existing_images: &compile.existing_images,
+            highlighted_heading: None,
+            search: &mut search,
+            measurer: &mut measurer,
+            image_cache: &mut image_cache,
+        };
+        let mut cmds = Vec::new();
+        let _ = layout_doc_block(
+            &mut ctx,
+            &compile.doc.blocks[0],
+            45.0,
+            45.0,
+            422.0,
+            1.0,
+            false,
+            false,
+            0,
+            &mut cmds,
+        );
+
+        let text_lines: Vec<(f32, &Vec<StyledSpanRun>)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                PageDrawCmd::TextLine { y, runs, .. } => Some((*y, runs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_lines.len(), 2, "title should stay on 1 line above subtitle: {:?}", text_lines);
+        let title_fs = text_lines[0].1[0].font_size;
+        assert!(title_fs <= 25.0, "Huge title must be single-scaled (~21px), got {title_fs}");
+        assert!(
+            text_lines[1].0 >= text_lines[0].0 + title_fs * 1.25,
+            "subtitle y={} must clear title y={} + fs={title_fs}",
+            text_lines[1].0,
+            text_lines[0].0
+        );
+
+        // Verify borderless rendered sheet edge pixels are pure white (N50)
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key,
+            &cfg,
+        );
+        let top_left = snap.pages[0].sharp_image.as_bytes(0).unwrap();
+        assert_eq!(&top_left[0..4], &[255, 255, 255, 255]);
+    }
+}

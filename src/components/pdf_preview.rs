@@ -1,26 +1,30 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Div, ElementId, Entity, FontStyle, FontWeight, HighlightStyle, Hsla, MouseButton,
-    StrikethroughStyle, StyledText, UnderlineStyle, WindowControlArea, div, font, img, prelude::*,
-    px,
+    AnyElement, Bounds, Corners, Div, ElementId, Entity, FontStyle, FontWeight, HighlightStyle,
+    Hsla, MouseButton, Pixels, ScrollHandle, StrikethroughStyle, StyledText, UnderlineStyle,
+    WindowControlArea, canvas, div, font, img, prelude::*, px,
 };
 
 use crate::anim;
 use crate::assets::icon;
+use crate::blur::{GaussianPyramid, PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::components::text_input::TextInput;
 use crate::latex::compiler::CompileResult;
 use crate::latex::parser::{
     ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, ListItem, TableRow, spans_plain_text,
 };
 use crate::models::{PageSize, PreviewLayout, ZoomLevel};
+use crate::pdf_raster::RenderedDocumentSnapshot;
 use crate::theme::{
-    BG_APP, BG_PREVIEW, BG_PREVIEW_SURROUND, BORDER_PREVIEW, FONT_MONO, FONT_SERIF, N150, N200,
-    N300, N450, N50, N600, N700, N800, N900, N950, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
-    color, color_alpha, paper_shadow, radius_pill,
+    BG_APP, BG_PREVIEW, BG_PREVIEW_SURROUND, BORDER_PREVIEW, FONT_MONO, FONT_SERIF, N200, N300,
+    N450, N50, N600, N700, N800, N900, N950, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
+    color_alpha, paper_shadow, radius_pill,
 };
 
 pub struct PdfPreviewViewState<'a> {
@@ -38,6 +42,10 @@ pub struct PdfPreviewViewState<'a> {
     pub search_query: &'a str,
     pub search_match_idx: usize,
     pub cached_total_matches: Option<usize>,
+    pub blur_config: ProgressiveBlurConfig,
+    pub blur_cache: &'a Rc<RefCell<PreviewBlurCache>>,
+    pub rendered_snapshot: Option<Arc<RenderedDocumentSnapshot>>,
+    pub scroll_handle: &'a ScrollHandle,
 }
 
 pub struct PdfPreviewActions {
@@ -57,6 +65,21 @@ pub struct PdfPreviewActions {
     pub on_prev_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_next_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_go_to_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    pub on_user_scroll_preview: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+}
+
+/// Computes the vertical scroll offset (logical px) needed to bring `page_1based` to the top
+/// of the preview scroll viewport, accounting for each page's height and the inter-page `page_gap`.
+pub fn page_scroll_y_offset(page_heights: &[f32], page_1based: usize, page_gap: f32) -> f32 {
+    if page_1based <= 1 || page_heights.is_empty() {
+        return 0.0;
+    }
+    let count = (page_1based - 1).min(page_heights.len().saturating_sub(1));
+    page_heights[..count]
+        .iter()
+        .map(|h| h + page_gap)
+        .sum::<f32>()
+        .max(0.0)
 }
 
 struct SearchHighlightState {
@@ -283,8 +306,50 @@ pub fn render_pdf_preview(
     };
 
     let show_page_footer = state.preview_layout == PreviewLayout::Segmented && total_pages > 1;
+    let placements: Rc<RefCell<Vec<PagePlacement>>> = Rc::new(RefCell::new(Vec::new()));
     let mut page_cards: Vec<AnyElement> = Vec::with_capacity(page_slices.len());
-    {
+
+    if let Some(snapshot) = state.rendered_snapshot.clone() {
+        for (p_idx, page_asset) in snapshot.pages.iter().enumerate() {
+            let display_w = paper_w;
+            let ratio = if page_asset.logical_w > 0.0 {
+                display_w / page_asset.logical_w
+            } else {
+                1.0
+            };
+            let display_h = page_asset.logical_h * ratio;
+            let sharp_img = page_asset.sharp_image.clone();
+            let placements_ref = placements.clone();
+
+            let tile = div()
+                .relative()
+                .w(px(display_w))
+                .h(px(display_h))
+                .flex_shrink_0()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            placements_ref.borrow_mut().push(PagePlacement {
+                                page_index: p_idx,
+                                bounds: bounds_to_array(bounds),
+                            });
+                        },
+                        move |bounds, (), window, _| {
+                            let _ = window.paint_image(
+                                bounds,
+                                Corners::all(px(0.0)),
+                                sharp_img.clone(),
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element();
+            page_cards.push(tile);
+        }
+    } else {
         let mut doc_ctx = DocRenderCtx {
             project_dir,
             doc_style,
@@ -295,7 +360,6 @@ pub fn render_pdf_preview(
         };
         for (p_idx, page_blocks) in page_slices.iter().enumerate() {
             let page_num = p_idx + 1;
-            let is_active_page = show_page_footer && page_num == active_page;
             let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(page_blocks.len());
             for b in *page_blocks {
                 rendered_blocks.push(render_doc_block(&mut doc_ctx, b, scale, false, false, 0));
@@ -306,7 +370,6 @@ pub fn render_pdf_preview(
                 pad_x,
                 pad_y,
                 scale,
-                is_active_page,
                 show_page_footer,
                 page_num,
                 total_pages,
@@ -345,6 +408,25 @@ pub fn render_pdf_preview(
         &actions,
     );
 
+    let bottom_scroll_pad = if state.blur_config.enabled {
+        state.blur_config.height_px.max(96.0)
+    } else {
+        96.0
+    };
+    let blur_overlay = if state.blur_config.enabled && state.blur_config.height_px > 1.0 {
+        state.rendered_snapshot.as_ref().map(|snapshot| {
+            render_preview_bottom_progressive_blur(
+                state.blur_config,
+                state.blur_cache.clone(),
+                snapshot.clone(),
+                placements.clone(),
+            )
+        })
+    } else {
+        None
+    };
+
+    let on_user_scroll_preview = actions.on_user_scroll_preview.clone();
     div()
         .relative()
         .flex()
@@ -365,11 +447,15 @@ pub fn render_pdf_preview(
                 .min_w_0()
                 .min_h_0()
                 .overflow_scroll()
+                .track_scroll(state.scroll_handle)
+                .on_scroll_wheel(move |_, w, cx| {
+                    on_user_scroll_preview(w, cx);
+                })
                 .rounded_b(px(15.0))
                 .bg(color(BG_PREVIEW_SURROUND))
                 .py(px(18.0))
                 .px(px(16.0))
-                .pb(px(108.0))
+                .pb(px(bottom_scroll_pad))
                 .flex()
                 .flex_col()
                 .child(anim::slide_up_fade(
@@ -379,6 +465,8 @@ pub fn render_pdf_preview(
                     cards_wrap,
                 )),
         )
+        // Bottom progressive Gaussian blur behind floating controls (scroll-through)
+        .when_some(blur_overlay, |d, blur_el| d.child(blur_el))
         // Floating PDF Search Bar (when search is active)
         .when_some(search_bar, |d, bar| d.child(bar))
         // Bottom floating dark pill controls: Rotate | Zoom - / Reset / + | Search | Prev / Page / Next
@@ -393,7 +481,6 @@ fn render_preview_page_card(
     pad_x: f32,
     pad_y: f32,
     scale: f32,
-    is_active_page: bool,
     show_page_footer: bool,
     page_num: usize,
     total_pages: usize,
@@ -407,31 +494,24 @@ fn render_preview_page_card(
         .px(px(pad_x))
         .py(px(pad_y))
         .bg(color(N50))
-        .border_1()
-        .border_color(if is_active_page {
-            color(N600)
-        } else {
-            color(N150)
-        })
-        .shadow(paper_shadow())
         .flex()
         .flex_col()
         .gap(px(5.0 * scale))
         .children(rendered_blocks);
 
     if show_page_footer {
+        let footer_text = format!("Page {page_num} of {total_pages}");
+        let footer = div()
+            .text_size(px(11.0))
+            .text_color(color(N450))
+            .child(footer_text);
         div()
             .flex()
             .flex_col()
             .items_center()
             .gap(px(6.0))
             .child(sheet)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(N450))
-                    .child(format!("Page {page_num} of {total_pages}")),
-            )
+            .child(footer)
             .into_any_element()
     } else {
         sheet.into_any_element()
@@ -876,6 +956,60 @@ fn render_preview_bottom_island(
                 ),
         );
     anim::slide_from_bottom_abs("pdf-bottom-island-anim", 220, 18.0, 12.0, island)
+}
+
+fn bounds_to_array(bounds: Bounds<Pixels>) -> [f32; 4] {
+    [
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    ]
+}
+
+#[inline(never)]
+fn render_preview_bottom_progressive_blur(
+    config: ProgressiveBlurConfig,
+    blur_cache: Rc<RefCell<PreviewBlurCache>>,
+    snapshot: Arc<RenderedDocumentSnapshot>,
+    placements: Rc<RefCell<Vec<PagePlacement>>>,
+) -> AnyElement {
+    canvas(
+        |_bounds, _, _| {},
+        move |bounds, (), window, cx| {
+            let pyramids: Vec<&GaussianPyramid> =
+                snapshot.pages.iter().map(|p| &p.blur_pyramid).collect();
+            if let Some(img) = blur_cache.borrow_mut().composite_from_snapshot(
+                bounds,
+                &placements.borrow(),
+                snapshot.id,
+                &pyramids,
+                BG_PREVIEW_SURROUND,
+                &config,
+                window,
+                cx,
+            ) {
+                let _ = window.paint_image(
+                    bounds,
+                    Corners {
+                        top_left: px(0.0),
+                        top_right: px(0.0),
+                        bottom_right: px(15.0),
+                        bottom_left: px(15.0),
+                    },
+                    img,
+                    0,
+                    false,
+                );
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .bottom_0()
+    .h(px(config.height_px))
+    .into_any_element()
 }
 
 fn paper_h_or_min(h: f32) -> f32 {
@@ -1914,6 +2048,7 @@ fn render_block_display_math(
     scale: f32,
     body_fs: f32,
 ) -> AnyElement {
+    let math_fs = body_fs * 1.05;
     let mut line_els = Vec::with_capacity(lines.len());
     for line in lines {
         let st = render_plain_with_search(line, ctx.search);
@@ -1922,7 +2057,7 @@ fn render_block_display_math(
                 .max_w_full()
                 .min_w_0()
                 .font(font(FONT_SERIF))
-                .text_size(px(body_fs * 1.05))
+                .text_size(px(math_fs))
                 .text_color(color(N950))
                 .child(st),
         );
@@ -2117,6 +2252,7 @@ fn render_block_verbatim(
     scale: f32,
     body_fs: f32,
 ) -> AnyElement {
+    let mono_fs = (body_fs * 0.88).clamp(6.5, 16.0);
     let st = render_plain_with_search(raw, ctx.search);
     div()
         .w_full()
@@ -2128,7 +2264,7 @@ fn render_block_verbatim(
         .border_color(color(0xe4e4e7))
         .overflow_hidden()
         .font(font(FONT_MONO))
-        .text_size(px((body_fs * 0.88).clamp(6.5, 16.0)))
+        .text_size(px(mono_fs))
         .line_height(px(body_fs * 1.35))
         .text_color(color(0x18181b))
         .child(st)
@@ -2241,6 +2377,8 @@ fn render_block_table(
                 .iter()
                 .map(span_size_scale)
                 .fold(1.0f32, f32::min);
+            let left_fs = (body_fs * left_scale).clamp(6.2, 20.0);
+            let right_fs = (body_fs * right_scale).clamp(6.2, 20.0);
             let left_st =
                 render_styled_spans(&left_spans, color(N950), false, hidelinks, ctx.search);
             let right_st =
@@ -2260,7 +2398,7 @@ fn render_block_table(
                             .flex_1()
                             .min_w_0()
                             .font(font(FONT_SERIF))
-                            .text_size(px((body_fs * left_scale).clamp(6.2, 20.0)))
+                            .text_size(px(left_fs))
                             .text_color(color(N950))
                             .child(left_st),
                     )
@@ -2268,7 +2406,7 @@ fn render_block_table(
                         div()
                             .flex_shrink_0()
                             .font(font(FONT_SERIF))
-                            .text_size(px((body_fs * right_scale).clamp(6.2, 20.0)))
+                            .text_size(px(right_fs))
                             .text_color(color(N950))
                             .child(right_st),
                     ),
@@ -2293,6 +2431,7 @@ fn render_block_table(
                 .get(c_i)
                 .copied()
                 .unwrap_or(ColAlign::Center);
+            let cell_fs = body_fs * 0.9;
             let cell_st =
                 render_styled_spans(&cell_spans, color(N950), false, hidelinks, ctx.search);
             cell_els.push(
@@ -2310,7 +2449,7 @@ fn render_block_table(
                         d.border_l_1().border_color(color(N950))
                     })
                     .font(font(FONT_SERIF))
-                    .text_size(px(body_fs * 0.9))
+                    .text_size(px(cell_fs))
                     .text_color(color(N950))
                     .child(cell_st),
             );
@@ -2361,6 +2500,7 @@ fn render_block_caption(
 ) -> AnyElement {
     let mut full = vec![InlineSpan::Bold(format!("{label}: "))];
     full.extend(spans.iter().cloned());
+    let cap_fs = body_fs * 0.9;
     let st = render_styled_spans(&full, color(N600), false, ctx.doc_style.hidelinks, ctx.search);
     div()
         .w_full()
@@ -2369,7 +2509,7 @@ fn render_block_caption(
         .justify_center()
         .px(px(12.0 * scale))
         .font(font(FONT_SERIF))
-        .text_size(px(body_fs * 0.9))
+        .text_size(px(cap_fs))
         .text_color(color(N600))
         .child(st)
         .into_any_element()
@@ -2659,5 +2799,14 @@ mod tests {
         let _ = render_doc_block(&mut ctx, &nested, 1.0, false, false, 0);
         // Stopped before reaching the Heading at depth 40 (> 32).
         assert_eq!(next_heading_id, 0);
+    }
+
+    #[test]
+    fn page_scroll_y_offset_targets_each_page_top() {
+        let heights = [700.0f32, 700.0, 500.0];
+        assert_eq!(page_scroll_y_offset(&heights, 1, 20.0), 0.0);
+        assert_eq!(page_scroll_y_offset(&heights, 2, 20.0), 720.0);
+        assert_eq!(page_scroll_y_offset(&heights, 3, 20.0), 1440.0);
+        assert_eq!(page_scroll_y_offset(&heights, 10, 20.0), 1440.0);
     }
 }

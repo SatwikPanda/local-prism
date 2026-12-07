@@ -401,6 +401,10 @@ pub fn render_workspace(
                         right_pane_width
                     };
                     let search_q = ws.pdf_search_input.read(cx).text().to_string();
+                    let (desired_zoom_key, _) = ws.compute_preview_zoom_key(window_width, cx);
+                    let rendered_snapshot = ws
+                        .preview_render_cache
+                        .find_best_for_display(&desired_zoom_key);
                     render_pdf_preview(
                         &project_dir,
                         &ws.compile_result,
@@ -423,6 +427,10 @@ pub fn render_workspace(
                             } else {
                                 0
                             }),
+                            blur_config: ws.preview_blur_config,
+                            blur_cache: &ws.preview_blur_cache,
+                            rendered_snapshot,
+                            scroll_handle: &ws.pdf_scroll_handle,
                         },
                         PdfPreviewActions {
                             on_toggle_page_style_menu: {
@@ -590,27 +598,17 @@ pub fn render_workspace(
                             },
                             on_prev_page: {
                                 let e = app_entity.clone();
-                                Rc::new(move |_, cx| {
+                                Rc::new(move |window, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
-                                        {
-                                            w.current_page = w.current_page.saturating_sub(1).max(1);
-                                        }
-                                        cx.notify();
+                                        this.step_preview_page(-1, window, cx);
                                     });
                                 })
                             },
                             on_next_page: {
                                 let e = app_entity.clone();
-                                Rc::new(move |_, cx| {
+                                Rc::new(move |window, cx| {
                                     e.update(cx, |this, cx| {
-                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen
-                                        {
-                                            w.ensure_preview_caches(cx);
-                                            let max_pages = w.total_preview_pages();
-                                            w.current_page = (w.current_page + 1).min(max_pages);
-                                        }
-                                        cx.notify();
+                                        this.step_preview_page(1, window, cx);
                                     });
                                 })
                             },
@@ -618,6 +616,14 @@ pub fn render_workspace(
                                 let e = app_entity.clone();
                                 Rc::new(move |_, cx| {
                                     e.update(cx, |this, cx| this.sync_editor_to_pdf(cx));
+                                })
+                            },
+                            on_user_scroll_preview: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, _| {
+                                        this.cancel_preview_scroll_anim();
+                                    });
                                 })
                             },
                         },

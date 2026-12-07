@@ -1,9 +1,11 @@
 mod anim;
 mod app;
 mod assets;
+mod blur;
 mod components;
 mod latex;
 mod models;
+mod pdf_raster;
 mod storage;
 mod theme;
 mod views;

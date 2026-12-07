@@ -1,0 +1,933 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use gpui::{App, Bounds, Pixels, RenderImage, Window};
+use image::{Frame, RgbaImage};
+
+/// User-configurable settings for the bottom progressive Gaussian blur in the PDF preview.
+///
+/// Adjust these fields (or start from [`Self::pure_optical`], [`Self::subtle`], or
+/// [`Self::strong`]) to tune the blur height, radius ramp, quality, performance, and frost tint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgressiveBlurConfig {
+    /// Master toggle for the bottom progressive blur overlay.
+    pub enabled: bool,
+    /// Height of the blur region anchored to the bottom of the preview pane (logical px).
+    pub height_px: f32,
+    /// Minimum Gaussian blur sigma (px) at the top edge of the blur region.
+    pub min_sigma: f32,
+    /// Maximum Gaussian blur sigma (px) at the bottom edge of the blur region.
+    pub max_sigma: f32,
+    /// Nonlinear ramp exponent for sigma growth from top (`t=0`) to bottom (`t=1`).
+    /// `1.0` is linear; `> 1.0` keeps the top gentle and accelerates blur toward the bottom.
+    pub curve_exponent: f32,
+    /// Number of separable box-blur passes per Gaussian approximation (3 gives <1% Gaussian error).
+    pub box_passes: usize,
+    /// Number of discrete Gaussian scale-space pyramid levels interpolated per row (`2..=8`).
+    pub pyramid_levels: usize,
+    /// Integer downsampling factor for the blur pyramid (`1` = full 1x logical res, `2` = half res).
+    pub downsample: u32,
+    /// Soft alpha feather height (logical px) at the very top edge of the blur region.
+    pub edge_feather_px: f32,
+    /// Optional subtle frost tint color (`0xRRGGBB`) blended progressively toward the bottom.
+    pub tint_rgb: u32,
+    /// Maximum opacity of `tint_rgb` at the bottom edge (`0.0` = pure optical blur, no tint).
+    pub tint_opacity: f32,
+}
+
+impl Default for ProgressiveBlurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height_px: 132.0,
+            min_sigma: 0.4,
+            max_sigma: 12.0,
+            curve_exponent: 1.8,
+            box_passes: 3,
+            pyramid_levels: 5,
+            downsample: 1,
+            edge_feather_px: 26.0,
+            tint_rgb: 0xf5f5f7,
+            tint_opacity: 0.14,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl ProgressiveBlurConfig {
+    /// Pure optical progressive Gaussian blur with zero color tint overlay.
+    pub fn pure_optical() -> Self {
+        Self {
+            max_sigma: 12.0,
+            tint_opacity: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Subtle, compact progressive blur suitable for tighter viewports.
+    pub fn subtle() -> Self {
+        Self {
+            height_px: 100.0,
+            max_sigma: 6.5,
+            tint_opacity: 0.08,
+            ..Self::default()
+        }
+    }
+
+    /// Strong, tall progressive frosted blur for heavy visual separation under floating controls.
+    pub fn strong() -> Self {
+        Self {
+            height_px: 156.0,
+            max_sigma: 18.0,
+            tint_opacity: 0.22,
+            ..Self::default()
+        }
+    }
+
+    /// Feeds every configuration parameter into `hasher` for deterministic cache invalidation.
+    pub fn hash_into(&self, hasher: &mut impl Hasher) {
+        self.enabled.hash(hasher);
+        self.height_px.to_bits().hash(hasher);
+        self.min_sigma.to_bits().hash(hasher);
+        self.max_sigma.to_bits().hash(hasher);
+        self.curve_exponent.to_bits().hash(hasher);
+        self.box_passes.hash(hasher);
+        self.pyramid_levels.hash(hasher);
+        self.downsample.hash(hasher);
+        self.edge_feather_px.to_bits().hash(hasher);
+        self.tint_rgb.hash(hasher);
+        self.tint_opacity.to_bits().hash(hasher);
+    }
+
+    /// Returns a 64-bit hash representing this configuration.
+    pub fn config_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.hash_into(&mut h);
+        h.finish()
+    }
+}
+
+/// Pre-computed multi-level Gaussian scale-space pyramid for a rendered page.
+#[derive(Debug, Clone)]
+pub struct GaussianPyramid {
+    pub width: usize,
+    pub height: usize,
+    pub content_w: usize,
+    pub content_h: usize,
+    pub pad_x: usize,
+    pub pad_y: usize,
+    pub level_sigmas: Vec<f32>,
+    pub levels: Vec<Vec<u8>>, // BGRA per level
+}
+
+/// Screen-space placement of a rendered page tile in logical window coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct PagePlacement {
+    pub page_index: usize,
+    pub bounds: [f32; 4], // [x, y, w, h]
+}
+
+/// Frame-to-frame cache for the composited blurred bottom strip `RenderImage`.
+pub struct PreviewBlurCache {
+    last_key: u64,
+    cached_image: Option<Arc<RenderImage>>,
+}
+
+impl Default for PreviewBlurCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewBlurCache {
+    pub fn new() -> Self {
+        Self {
+            last_key: 0,
+            cached_image: None,
+        }
+    }
+
+    /// Composites the progressive blur strip from pre-computed page `GaussianPyramid`s,
+    /// caching the resulting `RenderImage` when scroll/bounds/snapshot have not changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_from_snapshot(
+        &mut self,
+        blur_bounds: Bounds<Pixels>,
+        placements: &[PagePlacement],
+        snapshot_id: u64,
+        pyramids: &[&GaussianPyramid],
+        bg_rgb: u32,
+        config: &ProgressiveBlurConfig,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        if !config.enabled {
+            if let Some(old) = self.cached_image.take() {
+                cx.drop_image(old, Some(window));
+                self.last_key = 0;
+            }
+            return None;
+        }
+
+        let bx = f32::from(blur_bounds.origin.x);
+        let by = f32::from(blur_bounds.origin.y);
+        let bw = f32::from(blur_bounds.size.width);
+        let bh = f32::from(blur_bounds.size.height);
+        if bw < 2.0 || bh < 2.0 {
+            return None;
+        }
+
+        let blur_arr = [bx, by, bw, bh];
+        let mut hasher = DefaultHasher::new();
+        snapshot_id.hash(&mut hasher);
+        bg_rgb.hash(&mut hasher);
+        config.hash_into(&mut hasher);
+        (bx.round() as i32).hash(&mut hasher);
+        (by.round() as i32).hash(&mut hasher);
+        (bw.round() as i32).hash(&mut hasher);
+        (bh.round() as i32).hash(&mut hasher);
+        for p in placements {
+            p.page_index.hash(&mut hasher);
+            ((p.bounds[0] - bx).round() as i32).hash(&mut hasher);
+            ((p.bounds[1] - by).round() as i32).hash(&mut hasher);
+            (p.bounds[2].round() as i32).hash(&mut hasher);
+            (p.bounds[3].round() as i32).hash(&mut hasher);
+        }
+
+        let key = hasher.finish();
+        if key == self.last_key
+            && let Some(cached) = &self.cached_image
+        {
+            return Some(cached.clone());
+        }
+
+        let (out_w, out_h, strip_bgra) =
+            composite_progressive_blur_strip(blur_arr, placements, pyramids, bg_rgb, config);
+        if out_w == 0 || out_h == 0 || strip_bgra.len() != out_w * out_h * 4 {
+            return None;
+        }
+
+        let img_buf = RgbaImage::from_raw(out_w as u32, out_h as u32, strip_bgra)?;
+        let render_img = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
+
+        if let Some(old) = self.cached_image.replace(render_img.clone()) {
+            cx.drop_image(old, Some(window));
+        }
+        self.last_key = key;
+        Some(render_img)
+    }
+}
+
+/// Computes odd box widths `[w_0, ..., w_{n-1}]` whose iterated convolution matches a Gaussian
+/// with standard deviation `sigma` (Peter Kovesi, "Fast Almost-Gaussian Filtering", 2010).
+pub fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if sigma <= 0.0 {
+        return vec![1; n];
+    }
+
+    let w_ideal = ((12.0 * sigma * sigma) / (n as f32) + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if wl.is_multiple_of(2) {
+        wl = wl.saturating_sub(1);
+    }
+    let wl = wl.max(1);
+    let wu = wl + 2;
+
+    let nf = n as f32;
+    let wlf = wl as f32;
+    let m_ideal = (12.0 * sigma * sigma - nf * wlf * wlf - 4.0 * nf * wlf - 3.0 * nf)
+        / (-4.0 * wlf - 4.0);
+    let m = (m_ideal.round() as isize).clamp(0, n as isize) as usize;
+
+    (0..n).map(|i| if i < m { wl } else { wu }).collect()
+}
+
+/// O(1)-per-pixel 1D horizontal sliding-window box blur over BGRA pixels (RGB channels; preserves A=255).
+fn box_blur_h_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+
+    let diameter = (radius * 2 + 1) as u32;
+    let inv: u64 = ((1u64 << 24) + (diameter as u64 / 2)) / (diameter as u64);
+    let max_x = w - 1;
+
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let first_idx = row_off;
+        let last_idx = row_off + max_x * 4;
+
+        let fb = src[first_idx] as u32;
+        let fg = src[first_idx + 1] as u32;
+        let fr = src[first_idx + 2] as u32;
+
+        let mut acc_b = fb * (radius as u32 + 1);
+        let mut acc_g = fg * (radius as u32 + 1);
+        let mut acc_r = fr * (radius as u32 + 1);
+
+        for j in 1..=radius {
+            let sx = j.min(max_x);
+            let idx = row_off + sx * 4;
+            acc_b += src[idx] as u32;
+            acc_g += src[idx + 1] as u32;
+            acc_r += src[idx + 2] as u32;
+        }
+
+        for x in 0..w {
+            let out_idx = row_off + x * 4;
+            dst[out_idx] = (((acc_b as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst[out_idx + 1] = (((acc_g as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst[out_idx + 2] = (((acc_r as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst[out_idx + 3] = 255;
+
+            let add_x = x + radius + 1;
+            let (ab, ag, ar) = if add_x <= max_x {
+                let idx = row_off + add_x * 4;
+                (src[idx] as u32, src[idx + 1] as u32, src[idx + 2] as u32)
+            } else {
+                (
+                    src[last_idx] as u32,
+                    src[last_idx + 1] as u32,
+                    src[last_idx + 2] as u32,
+                )
+            };
+
+            let (rb, rg, rr) = if x >= radius {
+                let sub_x = x - radius;
+                let idx = row_off + sub_x * 4;
+                (src[idx] as u32, src[idx + 1] as u32, src[idx + 2] as u32)
+            } else {
+                (fb, fg, fr)
+            };
+
+            acc_b = acc_b + ab - rb;
+            acc_g = acc_g + ag - rg;
+            acc_r = acc_r + ar - rr;
+        }
+    }
+}
+
+/// Cache-blocked 4-byte BGRA pixel matrix transpose `(w x h) -> (h x w)`.
+fn transpose_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+    const TILE: usize = 32;
+    for y0 in (0..h).step_by(TILE) {
+        let y_end = (y0 + TILE).min(h);
+        for x0 in (0..w).step_by(TILE) {
+            let x_end = (x0 + TILE).min(w);
+            for y in y0..y_end {
+                let src_row = y * w * 4;
+                for x in x0..x_end {
+                    let s = src_row + x * 4;
+                    let d = (x * h + y) * 4;
+                    dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                }
+            }
+        }
+    }
+}
+
+/// Fast separable Gaussian blur over BGRA pixels using Kovesi/Kutskir sliding-window passes.
+pub fn fast_gaussian_blur_bgra(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    sigma: f32,
+    passes: usize,
+) -> Vec<u8> {
+    let expected_len = w.saturating_mul(h).saturating_mul(4);
+    if w == 0 || h == 0 || src.len() < expected_len {
+        return Vec::new();
+    }
+    if sigma <= 0.15 || passes == 0 {
+        return src[..expected_len].to_vec();
+    }
+
+    let boxes = boxes_for_gauss(sigma, passes);
+    let mut buf_a = src[..expected_len].to_vec();
+    let mut buf_b = vec![0u8; expected_len];
+
+    for &box_w in &boxes {
+        let radius = (box_w.saturating_sub(1)) / 2;
+        if radius > 0 {
+            box_blur_h_bgra(&buf_a, &mut buf_b, w, h, radius);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+        }
+    }
+
+    transpose_bgra(&buf_a, &mut buf_b, w, h);
+    std::mem::swap(&mut buf_a, &mut buf_b);
+
+    for &box_w in &boxes {
+        let radius = (box_w.saturating_sub(1)) / 2;
+        if radius > 0 {
+            box_blur_h_bgra(&buf_a, &mut buf_b, h, w, radius);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+        }
+    }
+
+    transpose_bgra(&buf_a, &mut buf_b, h, w);
+    buf_b
+}
+
+/// Cleanly box-area downsamples `src_bgra` (`src_w x src_h`) by integer `step` into `(dst_w, dst_h)`
+/// and places it inside a `(dst_w + pad_x*2) x (dst_h + pad_y*2)` buffer filled with `bg_rgb`.
+fn downsample_and_pad_bgra(
+    src_bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    step: usize,
+    pad_x: usize,
+    pad_y: usize,
+    bg_rgb: u32,
+) -> (usize, usize, usize, usize, Vec<u8>) {
+    let step = step.max(1);
+    let content_w = (src_w / step).max(1);
+    let content_h = (src_h / step).max(1);
+    let full_w = content_w + pad_x * 2;
+    let full_h = content_h + pad_y * 2;
+
+    let bg_b = (bg_rgb & 0xff) as u8;
+    let bg_g = ((bg_rgb >> 8) & 0xff) as u8;
+    let bg_r = ((bg_rgb >> 16) & 0xff) as u8;
+    let mut out = vec![0u8; full_w * full_h * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[0] = bg_b;
+        px[1] = bg_g;
+        px[2] = bg_r;
+        px[3] = 255;
+    }
+
+    if src_w == 0 || src_h == 0 || src_bgra.len() < src_w * src_h * 4 {
+        return (content_w, content_h, full_w, full_h, out);
+    }
+
+    let area = (step * step) as u32;
+    let half = area / 2;
+    for cy in 0..content_h {
+        let sy0 = cy * step;
+        let dst_row = (cy + pad_y) * full_w * 4;
+        for cx in 0..content_w {
+            let sx0 = cx * step;
+            let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
+            for dy in 0..step {
+                let sy = (sy0 + dy).min(src_h - 1);
+                let srow = sy * src_w * 4;
+                for dx in 0..step {
+                    let sx = (sx0 + dx).min(src_w - 1);
+                    let idx = srow + sx * 4;
+                    sb += src_bgra[idx] as u32;
+                    sg += src_bgra[idx + 1] as u32;
+                    sr += src_bgra[idx + 2] as u32;
+                }
+            }
+            let d = dst_row + (cx + pad_x) * 4;
+            out[d] = ((sb + half) / area).min(255) as u8;
+            out[d + 1] = ((sg + half) / area).min(255) as u8;
+            out[d + 2] = ((sr + half) / area).min(255) as u8;
+            out[d + 3] = 255;
+        }
+    }
+
+    (content_w, content_h, full_w, full_h, out)
+}
+
+/// Pre-computes a Gaussian scale-space pyramid for a HiDPI (`supersample`x) rendered page.
+///
+/// The resulting pyramid is padded with `bg_rgb` so page edges blur seamlessly into the surround,
+/// and each level builds incrementally via the Gaussian semigroup property.
+pub fn build_page_gaussian_pyramid(
+    sharp_bgra: &[u8],
+    sharp_w: usize,
+    sharp_h: usize,
+    supersample: u32,
+    bg_rgb: u32,
+    config: &ProgressiveBlurConfig,
+) -> GaussianPyramid {
+    let ds = config.downsample.max(1);
+    let step = (supersample.max(1) * ds) as usize;
+    let pad = ((config.max_sigma * 2.5) / (ds as f32))
+        .ceil()
+        .clamp(8.0, 48.0) as usize;
+
+    let (content_w, content_h, full_w, full_h, padded_base) =
+        downsample_and_pad_bgra(sharp_bgra, sharp_w, sharp_h, step, pad, pad, bg_rgb);
+
+    let min_sigma = (config.min_sigma.max(0.0)) / (ds as f32);
+    let max_sigma = (config.max_sigma.max(config.min_sigma)) / (ds as f32);
+    let level_count = config.pyramid_levels.clamp(2, 8);
+    let passes = config.box_passes.clamp(1, 5);
+    let curve = config.curve_exponent.clamp(0.25, 6.0);
+
+    let mut level_sigmas = Vec::with_capacity(level_count);
+    let mut levels = Vec::with_capacity(level_count);
+
+    for idx in 0..level_count {
+        let u = (idx as f32) / ((level_count - 1) as f32);
+        let target_sigma = min_sigma + (max_sigma - min_sigma) * u.powf(curve);
+        level_sigmas.push(target_sigma);
+        if idx == 0 {
+            levels.push(fast_gaussian_blur_bgra(
+                &padded_base,
+                full_w,
+                full_h,
+                target_sigma,
+                passes,
+            ));
+        } else {
+            let prev_sigma = level_sigmas[idx - 1];
+            let delta_sigma = (target_sigma * target_sigma - prev_sigma * prev_sigma)
+                .max(0.0)
+                .sqrt();
+            levels.push(fast_gaussian_blur_bgra(
+                &levels[idx - 1],
+                full_w,
+                full_h,
+                delta_sigma,
+                passes,
+            ));
+        }
+    }
+
+    GaussianPyramid {
+        width: full_w,
+        height: full_h,
+        content_w,
+        content_h,
+        pad_x: pad,
+        pad_y: pad,
+        level_sigmas,
+        levels,
+    }
+}
+
+/// Composites a bottom progressive Gaussian blur strip directly from pre-computed page pyramids.
+///
+/// Runs zero blur convolutions at scroll time—only per-row pyramid level interpolation and
+/// smoothstep top-edge feathering.
+pub fn composite_progressive_blur_strip(
+    blur_bounds: [f32; 4],
+    placements: &[PagePlacement],
+    pyramids: &[&GaussianPyramid],
+    bg_rgb: u32,
+    config: &ProgressiveBlurConfig,
+) -> (usize, usize, Vec<u8>) {
+    let [bx, by, bw, bh] = blur_bounds;
+    let ds = config.downsample.max(1) as f32;
+    let out_w = (bw / ds).round().max(1.0) as usize;
+    let out_h = (bh / ds).round().max(1.0) as usize;
+
+    let mut out = vec![0u8; out_w * out_h * 4];
+    let bg_b = (bg_rgb & 0xff) as f32;
+    let bg_g = ((bg_rgb >> 8) & 0xff) as f32;
+    let bg_r = ((bg_rgb >> 16) & 0xff) as f32;
+
+    let tint_b = (config.tint_rgb & 0xff) as f32;
+    let tint_g = ((config.tint_rgb >> 8) & 0xff) as f32;
+    let tint_r = ((config.tint_rgb >> 16) & 0xff) as f32;
+    let tint_max_a = config.tint_opacity.clamp(0.0, 1.0);
+
+    let min_sigma = (config.min_sigma.max(0.0)) / ds;
+    let max_sigma = (config.max_sigma.max(config.min_sigma)) / ds;
+    let curve = config.curve_exponent.clamp(0.25, 6.0);
+    let feather_rows = (config.edge_feather_px.max(0.0)) / ds;
+    let row_bytes = out_w * 4;
+
+    for oy in 0..out_h {
+        let t = if out_h <= 1 {
+            1.0
+        } else {
+            (oy as f32) / ((out_h - 1) as f32)
+        };
+        let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
+
+        let alpha_norm = if feather_rows <= 0.5 {
+            1.0
+        } else {
+            let u = ((oy as f32) / feather_rows).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let alpha_u8 = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
+        let tint_a = tint_max_a * t.powf(curve);
+        let inv_tint_a = 1.0 - tint_a;
+
+        let base_b = (bg_b * inv_tint_a + tint_b * tint_a).round().clamp(0.0, 255.0) as u8;
+        let base_g = (bg_g * inv_tint_a + tint_g * tint_a).round().clamp(0.0, 255.0) as u8;
+        let base_r = (bg_r * inv_tint_a + tint_r * tint_a).round().clamp(0.0, 255.0) as u8;
+
+        let dst_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
+        for px in dst_row.chunks_exact_mut(4) {
+            px[0] = base_b;
+            px[1] = base_g;
+            px[2] = base_r;
+            px[3] = alpha_u8;
+        }
+
+        let screen_y = by + ((oy as f32) + 0.5) * ds;
+
+        for pl in placements {
+            let Some(&pyr) = pyramids.get(pl.page_index) else {
+                continue;
+            };
+            if pyr.levels.is_empty() || pyr.content_w == 0 || pyr.content_h == 0 {
+                continue;
+            }
+            let [px_x, px_y, px_w, px_h] = pl.bounds;
+            if px_w < 1.0 || px_h < 1.0 {
+                continue;
+            }
+
+            let sx_scale = (pyr.content_w as f32) / px_w;
+            let sy_scale = (pyr.content_h as f32) / px_h;
+            let py_in_pyr = (screen_y - px_y) * sy_scale + (pyr.pad_y as f32);
+            if py_in_pyr < 0.0 || py_in_pyr >= (pyr.height as f32) {
+                continue;
+            }
+            let v = (py_in_pyr.floor() as usize).min(pyr.height - 1);
+
+            let pad_logical_x = (pyr.pad_x as f32) / sx_scale;
+            let start_ox = (((px_x - pad_logical_x - bx) / ds).floor() as isize)
+                .clamp(0, out_w as isize) as usize;
+            let end_ox = (((px_x + px_w + pad_logical_x - bx) / ds).ceil() as isize)
+                .clamp(0, out_w as isize) as usize;
+            if start_ox >= end_ox {
+                continue;
+            }
+
+            let level_count = pyr.levels.len();
+            let mut lo = 0usize;
+            while lo + 1 < level_count && pyr.level_sigmas[lo + 1] < target_sigma {
+                lo += 1;
+            }
+            let hi = (lo + 1).min(level_count - 1);
+            let span = pyr.level_sigmas[hi] - pyr.level_sigmas[lo];
+            let blend = if span > 1e-5 {
+                ((target_sigma - pyr.level_sigmas[lo]) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let w_hi = (blend * 256.0).round() as u32;
+            let w_lo = 256 - w_hi;
+
+            let lo_row = &pyr.levels[lo][v * pyr.width * 4..(v + 1) * pyr.width * 4];
+            let hi_row = &pyr.levels[hi][v * pyr.width * 4..(v + 1) * pyr.width * 4];
+
+            for ox in start_ox..end_ox {
+                let screen_x = bx + ((ox as f32) + 0.5) * ds;
+                let u_f = (screen_x - px_x) * sx_scale + (pyr.pad_x as f32);
+                if u_f < 0.0 || u_f >= (pyr.width as f32) {
+                    continue;
+                }
+                let u = (u_f.floor() as usize).min(pyr.width - 1);
+                let si = u * 4;
+                let b = ((lo_row[si] as u32 * w_lo + hi_row[si] as u32 * w_hi + 128) >> 8) as f32;
+                let g = ((lo_row[si + 1] as u32 * w_lo + hi_row[si + 1] as u32 * w_hi + 128)
+                    >> 8) as f32;
+                let r = ((lo_row[si + 2] as u32 * w_lo + hi_row[si + 2] as u32 * w_hi + 128)
+                    >> 8) as f32;
+
+                let di = ox * 4;
+                dst_row[di] = (b * inv_tint_a + tint_b * tint_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_row[di + 1] = (g * inv_tint_a + tint_g * tint_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_row[di + 2] = (r * inv_tint_a + tint_r * tint_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                dst_row[di + 3] = alpha_u8;
+            }
+        }
+    }
+
+    (out_w, out_h, out)
+}
+
+/// Builds a Gaussian scale-space pyramid and interpolates per-row to produce a continuous
+/// progressive Gaussian blur over `out_h` output rows (cropping `pad_rows` from top/bottom).
+#[allow(dead_code)]
+pub fn apply_progressive_gaussian_blur(
+    src_bgra: &[u8],
+    w: usize,
+    full_h: usize,
+    pad_rows: usize,
+    out_h: usize,
+    config: &ProgressiveBlurConfig,
+) -> Vec<u8> {
+    if w == 0 || out_h == 0 || full_h < pad_rows + out_h {
+        return Vec::new();
+    }
+
+    let ds = config.downsample.max(1) as f32;
+    let min_sigma = (config.min_sigma.max(0.0)) / ds;
+    let max_sigma = (config.max_sigma.max(config.min_sigma)) / ds;
+    let level_count = config.pyramid_levels.clamp(2, 8);
+    let passes = config.box_passes.clamp(1, 5);
+    let curve = config.curve_exponent.clamp(0.25, 6.0);
+
+    let mut level_sigmas = Vec::with_capacity(level_count);
+    let mut levels: Vec<Vec<u8>> = Vec::with_capacity(level_count);
+
+    for idx in 0..level_count {
+        let u = (idx as f32) / ((level_count - 1) as f32);
+        let target_sigma = min_sigma + (max_sigma - min_sigma) * u.powf(curve);
+        level_sigmas.push(target_sigma);
+        if idx == 0 {
+            levels.push(fast_gaussian_blur_bgra(
+                src_bgra,
+                w,
+                full_h,
+                target_sigma,
+                passes,
+            ));
+        } else {
+            let prev_sigma = level_sigmas[idx - 1];
+            let delta_sigma = (target_sigma * target_sigma - prev_sigma * prev_sigma)
+                .max(0.0)
+                .sqrt();
+            levels.push(fast_gaussian_blur_bgra(
+                &levels[idx - 1],
+                w,
+                full_h,
+                delta_sigma,
+                passes,
+            ));
+        }
+    }
+
+    let tint_b = (config.tint_rgb & 0xff) as f32;
+    let tint_g = ((config.tint_rgb >> 8) & 0xff) as f32;
+    let tint_r = ((config.tint_rgb >> 16) & 0xff) as f32;
+    let tint_max_a = config.tint_opacity.clamp(0.0, 1.0);
+    let feather_rows = (config.edge_feather_px.max(0.0)) / ds;
+
+    let mut out = vec![0u8; w * out_h * 4];
+    let row_bytes = w * 4;
+
+    for oy in 0..out_h {
+        let sy = oy + pad_rows;
+        let t = if out_h <= 1 {
+            1.0
+        } else {
+            (oy as f32) / ((out_h - 1) as f32)
+        };
+        let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
+
+        let mut lo = 0usize;
+        while lo + 1 < level_count && level_sigmas[lo + 1] < target_sigma {
+            lo += 1;
+        }
+        let hi = (lo + 1).min(level_count - 1);
+        let span = level_sigmas[hi] - level_sigmas[lo];
+        let blend = if span > 1e-5 {
+            ((target_sigma - level_sigmas[lo]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let alpha_norm = if feather_rows <= 0.5 {
+            1.0
+        } else {
+            let u = ((oy as f32) / feather_rows).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let alpha_u8 = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
+        let tint_a = tint_max_a * t.powf(curve);
+        let inv_tint_a = 1.0 - tint_a;
+
+        let src_off = sy * row_bytes;
+        let dst_off = oy * row_bytes;
+        let lo_row = &levels[lo][src_off..src_off + row_bytes];
+        let hi_row = &levels[hi][src_off..src_off + row_bytes];
+        let out_row = &mut out[dst_off..dst_off + row_bytes];
+
+        let w_hi = (blend * 256.0).round() as u32;
+        let w_lo = 256 - w_hi;
+
+        for x in 0..w {
+            let i = x * 4;
+            let b = ((lo_row[i] as u32 * w_lo + hi_row[i] as u32 * w_hi + 128) >> 8) as f32;
+            let g = ((lo_row[i + 1] as u32 * w_lo + hi_row[i + 1] as u32 * w_hi + 128) >> 8)
+                as f32;
+            let r = ((lo_row[i + 2] as u32 * w_lo + hi_row[i + 2] as u32 * w_hi + 128) >> 8)
+                as f32;
+
+            out_row[i] = (b * inv_tint_a + tint_b * tint_a).round().clamp(0.0, 255.0) as u8;
+            out_row[i + 1] = (g * inv_tint_a + tint_g * tint_a).round().clamp(0.0, 255.0) as u8;
+            out_row[i + 2] = (r * inv_tint_a + tint_r * tint_a).round().clamp(0.0, 255.0) as u8;
+            out_row[i + 3] = alpha_u8;
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boxes_for_gauss_matches_target_variance() {
+        for sigma in [1.0f32, 3.5, 8.0, 14.0] {
+            let boxes = boxes_for_gauss(sigma, 3);
+            assert_eq!(boxes.len(), 3);
+            for &b in &boxes {
+                assert_eq!(b % 2, 1, "box width {b} must be odd");
+            }
+            let variance: f32 = boxes.iter().map(|&w| ((w * w - 1) as f32) / 12.0).sum();
+            let target = sigma * sigma;
+            assert!(
+                (variance - target).abs() <= target * 0.35 + 1.0,
+                "sigma={sigma}, variance={variance}, target={target}, boxes={boxes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_gaussian_blur_preserves_constant_image_and_smooths_step_edge() {
+        let (w, h) = (32, 16);
+        let constant = vec![142u8; w * h * 4];
+        let blurred_const = fast_gaussian_blur_bgra(&constant, w, h, 4.0, 3);
+        assert_eq!(blurred_const.len(), constant.len());
+        for chunk in blurred_const.chunks_exact(4) {
+            assert!((chunk[0] as i32 - 142).abs() <= 1);
+            assert!((chunk[1] as i32 - 142).abs() <= 1);
+            assert!((chunk[2] as i32 - 142).abs() <= 1);
+        }
+
+        let mut step = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 0 } else { 255 };
+                let i = (y * w + x) * 4;
+                step[i] = v;
+                step[i + 1] = v;
+                step[i + 2] = v;
+                step[i + 3] = 255;
+            }
+        }
+        let blurred_step = fast_gaussian_blur_bgra(&step, w, h, 3.0, 3);
+        let mid_row = (h / 2) * w * 4;
+        let left_val = blurred_step[mid_row + (w / 2 - 4) * 4];
+        let boundary_val = blurred_step[mid_row + (w / 2) * 4];
+        let right_val = blurred_step[mid_row + (w / 2 + 4) * 4];
+        assert!(left_val < boundary_val && boundary_val < right_val);
+        assert!(left_val > 0 && right_val < 255);
+    }
+
+    #[test]
+    fn progressive_gaussian_blur_increases_spread_toward_bottom_and_feathers_top() {
+        let w = 48usize;
+        let pad_rows = 12usize;
+        let out_h = 60usize;
+        let full_h = out_h + pad_rows * 2;
+        let cfg = ProgressiveBlurConfig {
+            downsample: 1,
+            edge_feather_px: 12.0,
+            tint_opacity: 0.0,
+            min_sigma: 0.5,
+            max_sigma: 8.0,
+            ..ProgressiveBlurConfig::default()
+        };
+
+        let mut src = vec![255u8; w * full_h * 4];
+        for y in 0..full_h {
+            for x in 22..26 {
+                let i = (y * w + x) * 4;
+                src[i] = 0;
+                src[i + 1] = 0;
+                src[i + 2] = 0;
+            }
+        }
+
+        let out = apply_progressive_gaussian_blur(&src, w, full_h, pad_rows, out_h, &cfg);
+        assert_eq!(out.len(), w * out_h * 4);
+
+        assert_eq!(out[3], 0);
+        assert_eq!(out[(20 * w + 24) * 4 + 3], 255);
+
+        let top_center = out[(2 * w + 24) * 4];
+        let bottom_center = out[(58 * w + 24) * 4];
+        assert!(
+            bottom_center > top_center + 40,
+            "expected stronger diffusion at bottom: top={top_center}, bottom={bottom_center}"
+        );
+    }
+
+    #[test]
+    fn build_pyramid_and_composite_strip_increases_blur_without_seam() {
+        let sharp_w = 120usize;
+        let sharp_h = 160usize;
+        let mut sharp = vec![255u8; sharp_w * sharp_h * 4];
+        // Vertical black bar down center at 2x HiDPI
+        for y in 0..sharp_h {
+            for x in 56..64 {
+                let i = (y * sharp_w + x) * 4;
+                sharp[i] = 0;
+                sharp[i + 1] = 0;
+                sharp[i + 2] = 0;
+            }
+        }
+
+        let cfg = ProgressiveBlurConfig {
+            height_px: 60.0,
+            min_sigma: 0.4,
+            max_sigma: 8.0,
+            downsample: 1,
+            edge_feather_px: 12.0,
+            tint_opacity: 0.0,
+            ..ProgressiveBlurConfig::default()
+        };
+        let pyr = build_page_gaussian_pyramid(&sharp, sharp_w, sharp_h, 2, 0xf5f5f7, &cfg);
+        assert_eq!(pyr.content_w, 60);
+        assert_eq!(pyr.content_h, 80);
+
+        let placements = [PagePlacement {
+            page_index: 0,
+            bounds: [10.0, 0.0, 60.0, 80.0],
+        }];
+        let (ow, oh, strip) = composite_progressive_blur_strip(
+            [0.0, 20.0, 80.0, 60.0],
+            &placements,
+            &[&pyr],
+            0xf5f5f7,
+            &cfg,
+        );
+        assert_eq!((ow, oh), (80, 60));
+        assert_eq!(strip[3], 0);
+        assert_eq!(strip[(20 * ow + 40) * 4 + 3], 255);
+
+        let top_center = strip[(2 * ow + 40) * 4];
+        let bottom_center = strip[(58 * ow + 40) * 4];
+        assert!(
+            bottom_center > top_center + 30,
+            "expected stronger diffusion at bottom of composited strip: top={top_center}, bottom={bottom_center}"
+        );
+    }
+
+    #[test]
+    fn progressive_blur_config_presets_are_valid() {
+        for cfg in [
+            ProgressiveBlurConfig::default(),
+            ProgressiveBlurConfig::pure_optical(),
+            ProgressiveBlurConfig::subtle(),
+            ProgressiveBlurConfig::strong(),
+        ] {
+            assert!(cfg.enabled);
+            assert!(cfg.height_px > 0.0);
+            assert!(cfg.max_sigma >= cfg.min_sigma);
+            assert!(cfg.downsample >= 1);
+            assert!(cfg.pyramid_levels >= 2);
+            assert!(cfg.box_passes >= 1);
+            assert!((0.0..=1.0).contains(&cfg.tint_opacity));
+        }
+    }
+}
