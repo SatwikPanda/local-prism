@@ -430,7 +430,9 @@ pub fn render_workspace(
                             blur_config: ws.preview_blur_config,
                             blur_cache: &ws.preview_blur_cache,
                             rendered_snapshot,
-                            scroll_handle: &ws.pdf_scroll_handle,
+                            scroll_x: ws.pdf_scroll_x,
+                            scroll_y: ws.pdf_scroll_y,
+                            viewport_size: ws.pdf_viewport_size.clone(),
                         },
                         PdfPreviewActions {
                             on_toggle_page_style_menu: {
@@ -618,11 +620,11 @@ pub fn render_workspace(
                                     e.update(cx, |this, cx| this.sync_editor_to_pdf(cx));
                                 })
                             },
-                            on_user_scroll_preview: {
+                            on_scroll_wheel_preview: {
                                 let e = app_entity.clone();
-                                Rc::new(move |_, cx| {
-                                    e.update(cx, |this, _| {
-                                        this.cancel_preview_scroll_anim();
+                                Rc::new(move |event, window, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.on_preview_scroll_wheel(event, window, cx);
                                     });
                                 })
                             },

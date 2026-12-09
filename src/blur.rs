@@ -108,6 +108,15 @@ impl ProgressiveBlurConfig {
     }
 }
 
+/// Downsampled (typically 1x logical resolution) BGRA page bitmap used to build full-page
+/// Gaussian pyramids lazily or composite exact visible bottom strips during live editing.
+#[derive(Debug, Clone)]
+pub struct PageBaseBitmap {
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+}
+
 /// Pre-computed multi-level Gaussian scale-space pyramid for a rendered page.
 #[derive(Debug, Clone)]
 pub struct GaussianPyramid {
@@ -148,15 +157,18 @@ impl PreviewBlurCache {
         }
     }
 
-    /// Composites the progressive blur strip from pre-computed page `GaussianPyramid`s,
-    /// caching the resulting `RenderImage` when scroll/bounds/snapshot have not changed.
+    /// Composites the progressive blur strip from pre-computed page `GaussianPyramid`s
+    /// (falling back seamlessly to exact visible-strip blurring from `PageBaseBitmap`s when
+    /// any intersecting page is newly edited and its full-page pyramid is pending), caching
+    /// the resulting `RenderImage` when scroll/bounds/snapshot have not changed.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_from_snapshot(
         &mut self,
         blur_bounds: Bounds<Pixels>,
         placements: &[PagePlacement],
         snapshot_id: u64,
-        pyramids: &[&GaussianPyramid],
+        pyramids: &[Option<&GaussianPyramid>],
+        bases: &[&PageBaseBitmap],
         bg_rgb: u32,
         config: &ProgressiveBlurConfig,
         window: &mut Window,
@@ -202,8 +214,23 @@ impl PreviewBlurCache {
             return Some(cached.clone());
         }
 
-        let (out_w, out_h, strip_bgra) =
-            composite_progressive_blur_strip(blur_arr, placements, pyramids, bg_rgb, config);
+        let pad_logical = (config.max_sigma * 2.5).ceil().clamp(8.0, 48.0);
+        let all_intersecting_have_pyramids = placements.iter().all(|pl| {
+            let py0 = pl.bounds[1];
+            let py1 = py0 + pl.bounds[3];
+            let intersects = py1 >= (by - pad_logical) && py0 <= (by + bh + pad_logical);
+            !intersects
+                || pyramids
+                    .get(pl.page_index)
+                    .and_then(|opt| *opt)
+                    .is_some()
+        });
+
+        let (out_w, out_h, strip_bgra) = if all_intersecting_have_pyramids {
+            composite_progressive_blur_strip_opt(blur_arr, placements, pyramids, bg_rgb, config)
+        } else {
+            composite_progressive_blur_strip_from_bases(blur_arr, placements, bases, bg_rgb, config)
+        };
         if out_w == 0 || out_h == 0 || strip_bgra.len() != out_w * out_h * 4 {
             return None;
         }
@@ -439,26 +466,65 @@ fn downsample_and_pad_bgra(
     (content_w, content_h, full_w, full_h, out)
 }
 
-/// Pre-computes a Gaussian scale-space pyramid for a HiDPI (`supersample`x) rendered page.
-///
-/// The resulting pyramid is padded with `bg_rgb` so page edges blur seamlessly into the surround,
-/// and each level builds incrementally via the Gaussian semigroup property.
-pub fn build_page_gaussian_pyramid(
+/// Cleanly box-area downsamples a HiDPI (`supersample`x) BGRA page into a `downsample`x
+/// unpadded `PageBaseBitmap` suitable for both instant bottom-strip blurring and lazy
+/// full-page `GaussianPyramid` construction.
+pub fn downsample_page_base_bgra(
     sharp_bgra: &[u8],
     sharp_w: usize,
     sharp_h: usize,
     supersample: u32,
+    downsample: u32,
+    bg_rgb: u32,
+) -> PageBaseBitmap {
+    let ds = downsample.max(1);
+    let step = (supersample.max(1) * ds) as usize;
+    let (_, _, width, height, bgra) =
+        downsample_and_pad_bgra(sharp_bgra, sharp_w, sharp_h, step, 0, 0, bg_rgb);
+    PageBaseBitmap {
+        width,
+        height,
+        bgra,
+    }
+}
+
+/// Builds a pre-computed `GaussianPyramid` directly from an already-downsampled [`PageBaseBitmap`].
+pub fn build_page_gaussian_pyramid_from_base(
+    base: &PageBaseBitmap,
     bg_rgb: u32,
     config: &ProgressiveBlurConfig,
 ) -> GaussianPyramid {
     let ds = config.downsample.max(1);
-    let step = (supersample.max(1) * ds) as usize;
     let pad = ((config.max_sigma * 2.5) / (ds as f32))
         .ceil()
         .clamp(8.0, 48.0) as usize;
 
-    let (content_w, content_h, full_w, full_h, padded_base) =
-        downsample_and_pad_bgra(sharp_bgra, sharp_w, sharp_h, step, pad, pad, bg_rgb);
+    let content_w = base.width.max(1);
+    let content_h = base.height.max(1);
+    let full_w = content_w + pad * 2;
+    let full_h = content_h + pad * 2;
+
+    let bg_b = (bg_rgb & 0xff) as u8;
+    let bg_g = ((bg_rgb >> 8) & 0xff) as u8;
+    let bg_r = ((bg_rgb >> 16) & 0xff) as u8;
+    let mut padded_base = vec![0u8; full_w * full_h * 4];
+    for px in padded_base.chunks_exact_mut(4) {
+        px[0] = bg_b;
+        px[1] = bg_g;
+        px[2] = bg_r;
+        px[3] = 255;
+    }
+    if base.bgra.len() >= base.width.saturating_mul(base.height).saturating_mul(4)
+        && base.width > 0
+        && base.height > 0
+    {
+        let src_row_bytes = base.width * 4;
+        for y in 0..base.height {
+            let s0 = y * src_row_bytes;
+            let d0 = ((y + pad) * full_w + pad) * 4;
+            padded_base[d0..d0 + src_row_bytes].copy_from_slice(&base.bgra[s0..s0 + src_row_bytes]);
+        }
+    }
 
     let min_sigma = (config.min_sigma.max(0.0)) / (ds as f32);
     let max_sigma = (config.max_sigma.max(config.min_sigma)) / (ds as f32);
@@ -508,14 +574,50 @@ pub fn build_page_gaussian_pyramid(
     }
 }
 
+/// Pre-computes a Gaussian scale-space pyramid for a HiDPI (`supersample`x) rendered page.
+///
+/// The resulting pyramid is padded with `bg_rgb` so page edges blur seamlessly into the surround,
+/// and each level builds incrementally via the Gaussian semigroup property.
+#[allow(dead_code)]
+pub fn build_page_gaussian_pyramid(
+    sharp_bgra: &[u8],
+    sharp_w: usize,
+    sharp_h: usize,
+    supersample: u32,
+    bg_rgb: u32,
+    config: &ProgressiveBlurConfig,
+) -> GaussianPyramid {
+    let base = downsample_page_base_bgra(
+        sharp_bgra,
+        sharp_w,
+        sharp_h,
+        supersample,
+        config.downsample,
+        bg_rgb,
+    );
+    build_page_gaussian_pyramid_from_base(&base, bg_rgb, config)
+}
+
 /// Composites a bottom progressive Gaussian blur strip directly from pre-computed page pyramids.
 ///
 /// Runs zero blur convolutions at scroll time—only per-row pyramid level interpolation and
 /// smoothstep top-edge feathering.
+#[allow(dead_code)]
 pub fn composite_progressive_blur_strip(
     blur_bounds: [f32; 4],
     placements: &[PagePlacement],
     pyramids: &[&GaussianPyramid],
+    bg_rgb: u32,
+    config: &ProgressiveBlurConfig,
+) -> (usize, usize, Vec<u8>) {
+    let opts: Vec<Option<&GaussianPyramid>> = pyramids.iter().copied().map(Some).collect();
+    composite_progressive_blur_strip_opt(blur_bounds, placements, &opts, bg_rgb, config)
+}
+
+fn composite_progressive_blur_strip_opt(
+    blur_bounds: [f32; 4],
+    placements: &[PagePlacement],
+    pyramids: &[Option<&GaussianPyramid>],
     bg_rgb: u32,
     config: &ProgressiveBlurConfig,
 ) -> (usize, usize, Vec<u8>) {
@@ -573,7 +675,7 @@ pub fn composite_progressive_blur_strip(
         let screen_y = by + ((oy as f32) + 0.5) * ds;
 
         for pl in placements {
-            let Some(&pyr) = pyramids.get(pl.page_index) else {
+            let Some(Some(pyr)) = pyramids.get(pl.page_index) else {
                 continue;
             };
             if pyr.levels.is_empty() || pyr.content_w == 0 || pyr.content_h == 0 {
@@ -651,9 +753,86 @@ pub fn composite_progressive_blur_strip(
     (out_w, out_h, out)
 }
 
+/// Blits the visible bottom strip (+ vertical Gaussian kernel padding) from `PageBaseBitmap`s
+/// and runs [`apply_progressive_gaussian_blur`] at full configured resolution (`config.downsample`),
+/// producing pixel-equivalent progressive blur output for live updates before idle pyramids finish.
+pub fn composite_progressive_blur_strip_from_bases(
+    blur_bounds: [f32; 4],
+    placements: &[PagePlacement],
+    bases: &[&PageBaseBitmap],
+    bg_rgb: u32,
+    config: &ProgressiveBlurConfig,
+) -> (usize, usize, Vec<u8>) {
+    let [bx, by, bw, bh] = blur_bounds;
+    let ds = config.downsample.max(1) as f32;
+    let out_w = (bw / ds).round().max(1.0) as usize;
+    let out_h = (bh / ds).round().max(1.0) as usize;
+    let pad_rows = ((config.max_sigma * 2.5) / ds).ceil().clamp(8.0, 48.0) as usize;
+    let full_h = out_h + pad_rows * 2;
+
+    let bg_b = (bg_rgb & 0xff) as u8;
+    let bg_g = ((bg_rgb >> 8) & 0xff) as u8;
+    let bg_r = ((bg_rgb >> 16) & 0xff) as u8;
+    let mut strip_src = vec![0u8; out_w * full_h * 4];
+    for px in strip_src.chunks_exact_mut(4) {
+        px[0] = bg_b;
+        px[1] = bg_g;
+        px[2] = bg_r;
+        px[3] = 255;
+    }
+
+    let row_bytes = out_w * 4;
+    for sy in 0..full_h {
+        let rel_oy = (sy as isize) - (pad_rows as isize);
+        let screen_y = by + ((rel_oy as f32) + 0.5) * ds;
+        let dst_row = &mut strip_src[sy * row_bytes..(sy + 1) * row_bytes];
+
+        for pl in placements {
+            let Some(&base) = bases.get(pl.page_index) else {
+                continue;
+            };
+            if base.width == 0 || base.height == 0 || base.bgra.len() < base.width * base.height * 4 {
+                continue;
+            }
+            let [px_x, px_y, px_w, px_h] = pl.bounds;
+            if px_w < 1.0 || px_h < 1.0 {
+                continue;
+            }
+            let sx_scale = (base.width as f32) / px_w;
+            let sy_scale = (base.height as f32) / px_h;
+            let py_in_base = (screen_y - px_y) * sy_scale;
+            if py_in_base < 0.0 || py_in_base >= (base.height as f32) {
+                continue;
+            }
+            let v = (py_in_base.floor() as usize).min(base.height - 1);
+            let base_row = &base.bgra[v * base.width * 4..(v + 1) * base.width * 4];
+
+            let start_ox = (((px_x - bx) / ds).floor() as isize).clamp(0, out_w as isize) as usize;
+            let end_ox = (((px_x + px_w - bx) / ds).ceil() as isize).clamp(0, out_w as isize) as usize;
+            if start_ox >= end_ox {
+                continue;
+            }
+
+            for ox in start_ox..end_ox {
+                let screen_x = bx + ((ox as f32) + 0.5) * ds;
+                let u_f = (screen_x - px_x) * sx_scale;
+                if u_f < 0.0 || u_f >= (base.width as f32) {
+                    continue;
+                }
+                let u = (u_f.floor() as usize).min(base.width - 1);
+                let si = u * 4;
+                let di = ox * 4;
+                dst_row[di..di + 4].copy_from_slice(&base_row[si..si + 4]);
+            }
+        }
+    }
+
+    let blurred = apply_progressive_gaussian_blur(&strip_src, out_w, full_h, pad_rows, out_h, config);
+    (out_w, out_h, blurred)
+}
+
 /// Builds a Gaussian scale-space pyramid and interpolates per-row to produce a continuous
 /// progressive Gaussian blur over `out_h` output rows (cropping `pad_rows` from top/bottom).
-#[allow(dead_code)]
 pub fn apply_progressive_gaussian_blur(
     src_bgra: &[u8],
     w: usize,
@@ -929,5 +1108,64 @@ mod tests {
             assert!(cfg.box_passes >= 1);
             assert!((0.0..=1.0).contains(&cfg.tint_opacity));
         }
+    }
+
+    #[test]
+    fn live_strip_blur_from_base_matches_pyramid_compositing() {
+        let sharp_w = 160usize;
+        let sharp_h = 200usize;
+        let mut sharp = vec![255u8; sharp_w * sharp_h * 4];
+        for y in 0..sharp_h {
+            for x in 72..88 {
+                let i = (y * sharp_w + x) * 4;
+                sharp[i] = 20;
+                sharp[i + 1] = 20;
+                sharp[i + 2] = 20;
+            }
+        }
+
+        let cfg = ProgressiveBlurConfig {
+            height_px: 64.0,
+            min_sigma: 0.4,
+            max_sigma: 8.0,
+            downsample: 1,
+            edge_feather_px: 14.0,
+            tint_opacity: 0.12,
+            ..ProgressiveBlurConfig::default()
+        };
+        let base = downsample_page_base_bgra(&sharp, sharp_w, sharp_h, 2, cfg.downsample, 0xf5f5f7);
+        let pyr = build_page_gaussian_pyramid_from_base(&base, 0xf5f5f7, &cfg);
+
+        let placements = [PagePlacement {
+            page_index: 0,
+            bounds: [16.0, 0.0, 80.0, 100.0],
+        }];
+        let blur_bounds = [0.0, 36.0, 112.0, 64.0];
+        let (pw, ph, pyr_strip) =
+            composite_progressive_blur_strip(blur_bounds, &placements, &[&pyr], 0xf5f5f7, &cfg);
+        let (bw, bh, live_strip) = composite_progressive_blur_strip_from_bases(
+            blur_bounds,
+            &placements,
+            &[&base],
+            0xf5f5f7,
+            &cfg,
+        );
+        assert_eq!((pw, ph), (bw, bh));
+        assert_eq!(pyr_strip.len(), live_strip.len());
+
+        let mut max_interior_diff = 0i32;
+        for y in 4..(ph - 4) {
+            for x in 4..(pw - 4) {
+                let idx = (y * pw + x) * 4;
+                for c in 0..4 {
+                    let d = (pyr_strip[idx + c] as i32 - live_strip[idx + c] as i32).abs();
+                    max_interior_diff = max_interior_diff.max(d);
+                }
+            }
+        }
+        assert!(
+            max_interior_diff <= 3,
+            "live strip blur diverged from full pyramid: max_interior_diff={max_interior_diff}"
+        );
     }
 }

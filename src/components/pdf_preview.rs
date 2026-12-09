@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -7,13 +7,15 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Bounds, Corners, Div, ElementId, Entity, FontStyle, FontWeight, HighlightStyle,
-    Hsla, MouseButton, Pixels, ScrollHandle, StrikethroughStyle, StyledText, UnderlineStyle,
+    Hsla, MouseButton, Pixels, ScrollWheelEvent, StrikethroughStyle, StyledText, UnderlineStyle,
     WindowControlArea, canvas, div, font, img, prelude::*, px,
 };
 
 use crate::anim;
 use crate::assets::icon;
-use crate::blur::{GaussianPyramid, PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
+use crate::blur::{
+    GaussianPyramid, PageBaseBitmap, PagePlacement, PreviewBlurCache, ProgressiveBlurConfig,
+};
 use crate::components::text_input::TextInput;
 use crate::latex::compiler::CompileResult;
 use crate::latex::parser::{
@@ -45,7 +47,9 @@ pub struct PdfPreviewViewState<'a> {
     pub blur_config: ProgressiveBlurConfig,
     pub blur_cache: &'a Rc<RefCell<PreviewBlurCache>>,
     pub rendered_snapshot: Option<Arc<RenderedDocumentSnapshot>>,
-    pub scroll_handle: &'a ScrollHandle,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub viewport_size: Rc<Cell<[f32; 2]>>,
 }
 
 pub struct PdfPreviewActions {
@@ -65,7 +69,7 @@ pub struct PdfPreviewActions {
     pub on_prev_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_next_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_go_to_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
-    pub on_user_scroll_preview: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    pub on_scroll_wheel_preview: Rc<dyn Fn(&ScrollWheelEvent, &mut gpui::Window, &mut gpui::App)>,
 }
 
 /// Computes the vertical scroll offset (logical px) needed to bring `page_1based` to the top
@@ -80,6 +84,37 @@ pub fn page_scroll_y_offset(page_heights: &[f32], page_1based: usize, page_gap: 
         .map(|h| h + page_gap)
         .sum::<f32>()
         .max(0.0)
+}
+
+/// Returns the 1-based page index most centered/active at vertical scroll offset `scroll_y`.
+pub fn page_for_scroll_y(page_heights: &[f32], scroll_y: f32, page_gap: f32) -> usize {
+    if page_heights.is_empty() {
+        return 1;
+    }
+    let anchor = (scroll_y + 120.0).max(0.0);
+    let mut top = 0.0f32;
+    for (idx, h) in page_heights.iter().enumerate() {
+        let bottom = top + *h;
+        if anchor < bottom + page_gap * 0.5 || idx + 1 == page_heights.len() {
+            return idx + 1;
+        }
+        top = bottom + page_gap;
+    }
+    page_heights.len()
+}
+
+/// Computes total scrollable content height (logical px) for the preview viewport.
+pub fn preview_content_height(
+    page_heights: &[f32],
+    page_gap: f32,
+    bottom_scroll_pad: f32,
+) -> f32 {
+    if page_heights.is_empty() {
+        return 18.0 + bottom_scroll_pad;
+    }
+    let pages_sum: f32 = page_heights.iter().sum();
+    let gaps = page_gap * (page_heights.len().saturating_sub(1) as f32);
+    18.0 + pages_sum + gaps + bottom_scroll_pad
 }
 
 struct SearchHighlightState {
@@ -426,7 +461,13 @@ pub fn render_pdf_preview(
         None
     };
 
-    let on_user_scroll_preview = actions.on_user_scroll_preview.clone();
+    let on_scroll_wheel_preview = actions.on_scroll_wheel_preview.clone();
+    let viewport_size_probe = state.viewport_size.clone();
+    let content_w_px = if paper_w > avail_w {
+        Some(paper_w + 32.0)
+    } else {
+        None
+    };
     div()
         .relative()
         .flex()
@@ -438,32 +479,53 @@ pub fn render_pdf_preview(
         .border_color(color(BORDER_PREVIEW))
         .overflow_hidden()
         .child(toolbar)
-        // Paper canvas
+        // Paper canvas (direct Lenis-controlled viewport matching code editor reliability)
         .child(
             div()
                 .id("pdf-paper-scroll")
+                .relative()
                 .flex_1()
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .overflow_scroll()
-                .track_scroll(state.scroll_handle)
-                .on_scroll_wheel(move |_, w, cx| {
-                    on_user_scroll_preview(w, cx);
-                })
+                .overflow_hidden()
                 .rounded_b(px(15.0))
                 .bg(color(BG_PREVIEW_SURROUND))
-                .py(px(18.0))
-                .px(px(16.0))
-                .pb(px(bottom_scroll_pad))
-                .flex()
-                .flex_col()
-                .child(anim::slide_up_fade(
-                    ("pdf-canvas-anim", layout_anim_key),
-                    180,
-                    6.0,
-                    cards_wrap,
-                )),
+                .on_scroll_wheel(move |event, w, cx| {
+                    on_scroll_wheel_preview(event, w, cx);
+                })
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            viewport_size_probe.set([
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                            ]);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-state.scroll_y))
+                        .left(px(-state.scroll_x))
+                        .when_some(content_w_px, |d, w| d.w(px(w)))
+                        .when(content_w_px.is_none(), |d| d.w_full())
+                        .py(px(18.0))
+                        .px(px(16.0))
+                        .pb(px(bottom_scroll_pad))
+                        .flex()
+                        .flex_col()
+                        .child(anim::slide_up_fade(
+                            ("pdf-canvas-anim", layout_anim_key),
+                            180,
+                            6.0,
+                            cards_wrap,
+                        )),
+                ),
         )
         // Bottom progressive Gaussian blur behind floating controls (scroll-through)
         .when_some(blur_overlay, |d, blur_el| d.child(blur_el))
@@ -977,13 +1039,22 @@ fn render_preview_bottom_progressive_blur(
     canvas(
         |_bounds, _, _| {},
         move |bounds, (), window, cx| {
-            let pyramids: Vec<&GaussianPyramid> =
-                snapshot.pages.iter().map(|p| &p.blur_pyramid).collect();
+            let pyramids: Vec<Option<&GaussianPyramid>> = snapshot
+                .pages
+                .iter()
+                .map(|p| p.blur_pyramid.as_deref())
+                .collect();
+            let bases: Vec<&PageBaseBitmap> = snapshot
+                .pages
+                .iter()
+                .map(|p| p.base_bitmap.as_ref())
+                .collect();
             if let Some(img) = blur_cache.borrow_mut().composite_from_snapshot(
                 bounds,
                 &placements.borrow(),
                 snapshot.id,
                 &pyramids,
+                &bases,
                 BG_PREVIEW_SURROUND,
                 &config,
                 window,
@@ -2808,5 +2879,22 @@ mod tests {
         assert_eq!(page_scroll_y_offset(&heights, 2, 20.0), 720.0);
         assert_eq!(page_scroll_y_offset(&heights, 3, 20.0), 1440.0);
         assert_eq!(page_scroll_y_offset(&heights, 10, 20.0), 1440.0);
+    }
+
+    #[test]
+    fn page_for_scroll_y_tracks_multi_page_offsets() {
+        let heights = [700.0f32, 700.0, 500.0];
+        assert_eq!(page_for_scroll_y(&heights, 0.0, 20.0), 1);
+        assert_eq!(page_for_scroll_y(&heights, 500.0, 20.0), 1);
+        assert_eq!(page_for_scroll_y(&heights, 720.0, 20.0), 2);
+        assert_eq!(page_for_scroll_y(&heights, 1440.0, 20.0), 3);
+    }
+
+    #[test]
+    fn preview_content_height_sums_pages_gaps_and_padding() {
+        let heights = [700.0f32, 700.0, 500.0];
+        // 18 top pad + (700 + 700 + 500) + 2 * 20 gaps + 132 bottom pad = 2090
+        assert_eq!(preview_content_height(&heights, 20.0, 132.0), 2090.0);
+        assert_eq!(preview_content_height(&[], 20.0, 96.0), 114.0);
     }
 }

@@ -8,6 +8,37 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t.clamp(0.0, 1.0)
 }
 
+pub const LENIS_LERP: f32 = 0.1;
+pub const SCROLL_SETTLE_EPSILON: f32 = 0.25;
+
+/// Advances a Lenis-style frame-rate-independent exponentially damped scroll step.
+/// Returns `(next_pos, velocity_px_per_sec, settled)`.
+pub fn lenis_damp_step(current: f32, target: f32, dt_secs: f32) -> (f32, f32, bool) {
+    let dt = dt_secs.clamp(1.0 / 240.0, 0.05);
+    let diff = target - current;
+    if diff.abs() <= SCROLL_SETTLE_EPSILON {
+        return (target, 0.0, true);
+    }
+    let alpha = 1.0 - (1.0 - LENIS_LERP).powf(dt * 60.0);
+    let next = current + diff * alpha;
+    if (target - next).abs() <= SCROLL_SETTLE_EPSILON {
+        (target, (target - current) / dt, true)
+    } else {
+        (next, (next - current) / dt, false)
+    }
+}
+
+/// Accumulates a scroll wheel delta onto `active_target` (or `current_pos` if idle),
+/// clamped to `[0.0, max_scroll]`.
+pub fn accumulate_smooth_scroll_target(
+    current_pos: f32,
+    active_target: Option<f32>,
+    delta_px: f32,
+    max_scroll: f32,
+) -> f32 {
+    (active_target.unwrap_or(current_pos) + delta_px).clamp(0.0, max_scroll.max(0.0))
+}
+
 #[inline(never)]
 pub fn fade_in(id: impl Into<ElementId>, duration_ms: u64, el: Div) -> AnyElement {
     el.with_animation(
@@ -124,5 +155,38 @@ mod tests {
             let v = ease(i as f32 / 20.0);
             assert!((0.0..=1.0).contains(&v), "out of range: {v}");
         }
+    }
+
+    #[test]
+    fn accumulate_smooth_scroll_target_clamps_and_stacks_momentum() {
+        assert_eq!(accumulate_smooth_scroll_target(100.0, None, 60.0, 500.0), 160.0);
+        assert_eq!(
+            accumulate_smooth_scroll_target(100.0, Some(220.0), 60.0, 500.0),
+            280.0
+        );
+        assert_eq!(
+            accumulate_smooth_scroll_target(400.0, Some(480.0), 100.0, 500.0),
+            500.0
+        );
+        assert_eq!(
+            accumulate_smooth_scroll_target(20.0, Some(10.0), -50.0, 500.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn lenis_damp_step_converges_cleanly() {
+        let mut pos = 0.0f32;
+        let target = 400.0f32;
+        for _ in 0..180 {
+            let (next, _vel, settled) = lenis_damp_step(pos, target, 1.0 / 60.0);
+            assert!(next >= pos && next <= target);
+            pos = next;
+            if settled {
+                assert!((pos - target).abs() <= SCROLL_SETTLE_EPSILON);
+                return;
+            }
+        }
+        panic!("lenis_damp_step did not converge within 180 frames (pos={pos})");
     }
 }

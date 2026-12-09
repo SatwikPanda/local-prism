@@ -86,25 +86,7 @@ pub enum CodeEditorEvent {
     CursorMoved,
 }
 
-pub const LENIS_LERP: f32 = 0.1;
-pub const SCROLL_SETTLE_EPSILON: f32 = 0.25;
-
-/// Advances a Lenis-style frame-rate-independent exponentially damped scroll step.
-/// Returns `(next_scroll_y, velocity_px_per_sec, settled)`.
-fn lenis_damp_step(current: f32, target: f32, dt_secs: f32) -> (f32, f32, bool) {
-    let dt = dt_secs.clamp(1.0 / 240.0, 0.05);
-    let diff = target - current;
-    if diff.abs() <= SCROLL_SETTLE_EPSILON {
-        return (target, 0.0, true);
-    }
-    let alpha = 1.0 - (1.0 - LENIS_LERP).powf(dt * 60.0);
-    let next = current + diff * alpha;
-    if (target - next).abs() <= SCROLL_SETTLE_EPSILON {
-        (target, (target - current) / dt, true)
-    } else {
-        (next, (next - current) / dt, false)
-    }
-}
+use crate::anim::{SCROLL_SETTLE_EPSILON, lenis_damp_step};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LineRange {

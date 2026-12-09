@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,7 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{App, RenderImage, Window};
 use image::{Frame, RgbaImage};
 
-use crate::blur::{GaussianPyramid, ProgressiveBlurConfig, build_page_gaussian_pyramid};
+use crate::blur::{
+    GaussianPyramid, PageBaseBitmap, ProgressiveBlurConfig, build_page_gaussian_pyramid_from_base,
+    downsample_page_base_bgra,
+};
 use crate::latex::compiler::CompileResult;
 use crate::latex::parser::{ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, TableRow};
 use crate::models::{PageSize, PreviewLayout};
@@ -39,17 +44,26 @@ pub struct PreviewZoomKey {
 
 #[derive(Debug, Clone)]
 pub struct RenderedPageAsset {
+    pub content_hash: u64,
+    pub search_seen_delta: usize,
     pub logical_w: f32,
     pub logical_h: f32,
     pub sharp_image: Arc<RenderImage>,
-    pub blur_pyramid: GaussianPyramid,
+    pub base_bitmap: Arc<PageBaseBitmap>,
+    pub blur_pyramid: Option<Arc<GaussianPyramid>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RenderedDocumentSnapshot {
     pub id: u64,
     pub key: PreviewZoomKey,
-    pub pages: Vec<RenderedPageAsset>,
+    pub pages: Vec<Arc<RenderedPageAsset>>,
+}
+
+impl RenderedDocumentSnapshot {
+    pub fn has_missing_pyramids(&self) -> bool {
+        self.pages.iter().any(|p| p.blur_pyramid.is_none())
+    }
 }
 
 /// Bounded LRU cache of multi-zoom rendered document snapshots + pre-computed blur pyramids.
@@ -120,23 +134,35 @@ impl PreviewRenderCache {
 
     pub fn insert(&mut self, snapshot: Arc<RenderedDocumentSnapshot>) {
         let rev = snapshot.key.compile_revision;
+        let mut removed_snaps = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
             let stale_rev = rev.saturating_sub(self.entries[i].key.compile_revision) > 1;
             if self.entries[i].key == snapshot.key || stale_rev {
-                let removed = self.entries.remove(i);
-                for p in &removed.pages {
-                    self.pending_drop.push(p.sharp_image.clone());
-                }
+                removed_snaps.push(self.entries.remove(i));
             } else {
                 i += 1;
             }
         }
         self.entries.push(snapshot);
         while self.entries.len() > MAX_CACHED_ZOOM_SNAPSHOTS {
-            let removed = self.entries.remove(0);
+            removed_snaps.push(self.entries.remove(0));
+        }
+
+        for removed in removed_snaps {
             for p in &removed.pages {
-                self.pending_drop.push(p.sharp_image.clone());
+                let still_used = self.entries.iter().any(|snap| {
+                    snap.pages
+                        .iter()
+                        .any(|kept| Arc::ptr_eq(&kept.sharp_image, &p.sharp_image))
+                });
+                let already_queued = self
+                    .pending_drop
+                    .iter()
+                    .any(|q| Arc::ptr_eq(q, &p.sharp_image));
+                if !still_used && !already_queued {
+                    self.pending_drop.push(p.sharp_image.clone());
+                }
             }
         }
     }
@@ -236,6 +262,263 @@ struct PageLayoutCtx<'a> {
     image_cache: &'a mut HashMap<String, Arc<RgbaImage>>,
 }
 
+fn hash_inline_span(span: &InlineSpan, hasher: &mut impl Hasher) {
+    std::mem::discriminant(span).hash(hasher);
+    match span {
+        InlineSpan::Text(s)
+        | InlineSpan::Bold(s)
+        | InlineSpan::Italic(s)
+        | InlineSpan::BoldItalic(s)
+        | InlineSpan::Code(s)
+        | InlineSpan::Underline(s)
+        | InlineSpan::Strikethrough(s)
+        | InlineSpan::SmallCaps(s)
+        | InlineSpan::Math(s)
+        | InlineSpan::Superscript(s)
+        | InlineSpan::Subscript(s) => s.hash(hasher),
+        InlineSpan::Run {
+            text,
+            bold,
+            italic,
+            small_caps,
+            size_scale,
+        } => {
+            text.hash(hasher);
+            bold.hash(hasher);
+            italic.hash(hasher);
+            small_caps.hash(hasher);
+            size_scale.to_bits().hash(hasher);
+        }
+        InlineSpan::Link {
+            label,
+            url,
+            size_scale,
+        } => {
+            label.hash(hasher);
+            url.hash(hasher);
+            size_scale.to_bits().hash(hasher);
+        }
+        InlineSpan::LatexLogo | InlineSpan::LineBreak => {}
+    }
+}
+
+fn hash_list_bullet(bullet: &ListBullet, hasher: &mut impl Hasher) {
+    std::mem::discriminant(bullet).hash(hasher);
+    if let ListBullet::Custom(s) = bullet {
+        s.hash(hasher);
+    }
+}
+
+fn hash_doc_block(
+    block: &DocBlock,
+    existing_images: &HashSet<String>,
+    hasher: &mut impl Hasher,
+) {
+    std::mem::discriminant(block).hash(hasher);
+    match block {
+        DocBlock::TitleBlock {
+            title,
+            author,
+            date,
+        } => {
+            title.len().hash(hasher);
+            for s in title {
+                hash_inline_span(s, hasher);
+            }
+            author.is_some().hash(hasher);
+            if let Some(a) = author {
+                a.len().hash(hasher);
+                for s in a {
+                    hash_inline_span(s, hasher);
+                }
+            }
+            date.is_some().hash(hasher);
+            if let Some(d) = date {
+                d.len().hash(hasher);
+                for s in d {
+                    hash_inline_span(s, hasher);
+                }
+            }
+        }
+        DocBlock::Centered(inner) | DocBlock::Abstract(inner) | DocBlock::Quote(inner) => {
+            inner.len().hash(hasher);
+            for b in inner {
+                hash_doc_block(b, existing_images, hasher);
+            }
+        }
+        DocBlock::Heading {
+            title,
+            spans,
+            number,
+            level,
+            line,
+        } => {
+            title.hash(hasher);
+            spans.len().hash(hasher);
+            for s in spans {
+                hash_inline_span(s, hasher);
+            }
+            number.hash(hasher);
+            level.hash(hasher);
+            line.hash(hasher);
+        }
+        DocBlock::Paragraph(spans) => {
+            spans.len().hash(hasher);
+            for s in spans {
+                hash_inline_span(s, hasher);
+            }
+        }
+        DocBlock::DisplayMath { lines, number } => {
+            lines.hash(hasher);
+            number.hash(hasher);
+        }
+        DocBlock::List {
+            ordered,
+            bullet,
+            compact,
+            indent_pt,
+            items,
+        } => {
+            ordered.hash(hasher);
+            hash_list_bullet(bullet, hasher);
+            compact.hash(hasher);
+            indent_pt.to_bits().hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                item.label.is_some().hash(hasher);
+                if let Some(lbl) = &item.label {
+                    lbl.len().hash(hasher);
+                    for s in lbl {
+                        hash_inline_span(s, hasher);
+                    }
+                }
+                item.blocks.len().hash(hasher);
+                for b in &item.blocks {
+                    hash_doc_block(b, existing_images, hasher);
+                }
+            }
+        }
+        DocBlock::Verbatim(raw) => raw.hash(hasher),
+        DocBlock::Theorem {
+            kind,
+            number,
+            title,
+            italic_body,
+            qed,
+            blocks,
+        } => {
+            kind.hash(hasher);
+            number.hash(hasher);
+            title.hash(hasher);
+            italic_body.hash(hasher);
+            qed.hash(hasher);
+            blocks.len().hash(hasher);
+            for b in blocks {
+                hash_doc_block(b, existing_images, hasher);
+            }
+        }
+        DocBlock::Table {
+            rows,
+            col_alignments,
+            has_vertical_borders,
+            spread_fill,
+        } => {
+            rows.len().hash(hasher);
+            for row in rows {
+                row.top_rule.hash(hasher);
+                row.bottom_rule.hash(hasher);
+                row.cells.len().hash(hasher);
+                for cell in &row.cells {
+                    cell.len().hash(hasher);
+                    for s in cell {
+                        hash_inline_span(s, hasher);
+                    }
+                }
+            }
+            col_alignments.len().hash(hasher);
+            for align in col_alignments {
+                std::mem::discriminant(align).hash(hasher);
+            }
+            has_vertical_borders.hash(hasher);
+            spread_fill.hash(hasher);
+        }
+        DocBlock::Caption { label, spans } => {
+            label.hash(hasher);
+            spans.len().hash(hasher);
+            for s in spans {
+                hash_inline_span(s, hasher);
+            }
+        }
+        DocBlock::Rule => {}
+        DocBlock::VSpace(pt) => pt.to_bits().hash(hasher),
+        DocBlock::MultiCols { cols, blocks } => {
+            cols.hash(hasher);
+            blocks.len().hash(hasher);
+            for b in blocks {
+                hash_doc_block(b, existing_images, hasher);
+            }
+        }
+        DocBlock::MinipageRow(cols) => {
+            cols.len().hash(hasher);
+            for col in cols {
+                col.len().hash(hasher);
+                for b in col {
+                    hash_doc_block(b, existing_images, hasher);
+                }
+            }
+        }
+        DocBlock::Image { path } => {
+            path.hash(hasher);
+            existing_images.contains(path).hash(hasher);
+        }
+        DocBlock::TikzCd { rows, arrows, raw } => {
+            rows.hash(hasher);
+            arrows.hash(hasher);
+            raw.hash(hasher);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_page_content_hash(
+    page_blocks: &[DocBlock],
+    doc_style: &DocStyle,
+    existing_images: &HashSet<String>,
+    key: &PreviewZoomKey,
+    footer_label: Option<&str>,
+    blur_config: &ProgressiveBlurConfig,
+    search_query_lower: &str,
+    search_seen_before: usize,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    page_blocks.len().hash(&mut hasher);
+    for block in page_blocks {
+        hash_doc_block(block, existing_images, &mut hasher);
+    }
+    doc_style.base_font_size.to_bits().hash(&mut hasher);
+    doc_style.margin_left.to_bits().hash(&mut hasher);
+    doc_style.margin_right.to_bits().hash(&mut hasher);
+    doc_style.margin_top.to_bits().hash(&mut hasher);
+    doc_style.margin_bottom.to_bits().hash(&mut hasher);
+    doc_style.section_has_rule.hash(&mut hasher);
+    doc_style.section_unnumbered.hash(&mut hasher);
+    doc_style.hidelinks.hash(&mut hasher);
+
+    std::mem::discriminant(&key.page_size).hash(&mut hasher);
+    key.rotation_deg.hash(&mut hasher);
+    std::mem::discriminant(&key.preview_layout).hash(&mut hasher);
+    key.paper_w_bucket.hash(&mut hasher);
+    key.highlighted_heading.hash(&mut hasher);
+    blur_config.downsample.hash(&mut hasher);
+    footer_label.hash(&mut hasher);
+    search_query_lower.hash(&mut hasher);
+    if !search_query_lower.is_empty() {
+        key.search_match_idx.hash(&mut hasher);
+        search_seen_before.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Renders all pages of a compiled document at `RENDER_SUPERSAMPLE`x HiDPI and builds each
 /// page's progressive Gaussian blur pyramid off-thread.
 pub fn render_document_snapshot(
@@ -244,6 +527,21 @@ pub fn render_document_snapshot(
     pages: &[Vec<DocBlock>],
     key: PreviewZoomKey,
     blur_config: &ProgressiveBlurConfig,
+) -> RenderedDocumentSnapshot {
+    render_document_snapshot_incremental(project_dir, compile, pages, key, blur_config, None, true)
+}
+
+/// Incrementally renders a document snapshot, reusing unchanged pages (`Arc<RenderedPageAsset>`)
+/// from `reuse_from` via deterministic per-page content hashing, and optionally skipping eager
+/// full-page `GaussianPyramid` construction (`build_pyramids = false`) for instant live updates.
+pub fn render_document_snapshot_incremental(
+    project_dir: &Path,
+    compile: &CompileResult,
+    pages: &[Vec<DocBlock>],
+    key: PreviewZoomKey,
+    blur_config: &ProgressiveBlurConfig,
+    reuse_from: Option<&RenderedDocumentSnapshot>,
+    build_pyramids: bool,
 ) -> RenderedDocumentSnapshot {
     let (raw_pt_w, raw_pt_h) = key.page_size.dimensions_pt();
     let (pt_w, pt_h) = if key.rotation_deg % 180 == 0 {
@@ -265,17 +563,76 @@ pub fn render_document_snapshot(
     let show_page_footer = key.preview_layout == PreviewLayout::Segmented && total_pages > 1;
     let query_lower = key.search_query.trim().to_ascii_lowercase();
     let mut search_state = SearchRasterState {
-        query_lower,
+        query_lower: query_lower.clone(),
         active_idx: key.search_match_idx,
         seen: 0,
     };
 
-    let mut measurer = FontMeasurer::new();
+    let reuse_map: HashMap<u64, Arc<RenderedPageAsset>> = reuse_from
+        .filter(|prev| {
+            prev.key.page_size == key.page_size
+                && prev.key.rotation_deg == key.rotation_deg
+                && prev.key.preview_layout == key.preview_layout
+                && prev.key.paper_w_bucket == key.paper_w_bucket
+                && prev.key.highlighted_heading == key.highlighted_heading
+                && prev.key.blur_config_hash == key.blur_config_hash
+        })
+        .map(|prev| {
+            prev.pages
+                .iter()
+                .map(|p| (p.content_hash, p.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut measurer: Option<FontMeasurer> = None;
     let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
     let mut rendered_pages = Vec::with_capacity(pages.len());
 
     for (p_idx, page_blocks) in pages.iter().enumerate() {
         let page_num = p_idx + 1;
+        let footer_label = if show_page_footer {
+            Some(format!("Page {page_num} of {total_pages}"))
+        } else {
+            None
+        };
+
+        let search_seen_before = search_state.seen;
+        let content_hash = compute_page_content_hash(
+            page_blocks,
+            doc_style,
+            &compile.existing_images,
+            &key,
+            footer_label.as_deref(),
+            blur_config,
+            &query_lower,
+            search_seen_before,
+        );
+
+        if let Some(existing) = reuse_map.get(&content_hash) {
+            search_state.seen += existing.search_seen_delta;
+            if !build_pyramids || existing.blur_pyramid.is_some() {
+                rendered_pages.push(existing.clone());
+            } else {
+                let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
+                    &existing.base_bitmap,
+                    BG_PREVIEW_SURROUND,
+                    blur_config,
+                ));
+                rendered_pages.push(Arc::new(RenderedPageAsset {
+                    content_hash: existing.content_hash,
+                    search_seen_delta: existing.search_seen_delta,
+                    logical_w: existing.logical_w,
+                    logical_h: existing.logical_h,
+                    sharp_image: existing.sharp_image.clone(),
+                    base_bitmap: existing.base_bitmap.clone(),
+                    blur_pyramid: Some(pyr),
+                }));
+            }
+            continue;
+        }
+
+        let font_measurer = measurer.get_or_insert_with(FontMeasurer::new);
         let mut cmds: Vec<PageDrawCmd> = Vec::with_capacity(128);
         let content_w = (paper_w - pad_x * 2.0).max(40.0);
 
@@ -285,7 +642,7 @@ pub fn render_document_snapshot(
             existing_images: &compile.existing_images,
             highlighted_heading: key.highlighted_heading.as_deref(),
             search: &mut search_state,
-            measurer: &mut measurer,
+            measurer: font_measurer,
             image_cache: &mut image_cache,
         };
 
@@ -308,16 +665,11 @@ pub fn render_document_snapshot(
                 &mut cmds,
             );
         }
+        let search_seen_delta = search_state.seen.saturating_sub(search_seen_before);
 
         let paper_h = (cur_y + pad_y).max(paper_min_h);
         let footer_h = if show_page_footer { 24.0 } else { 0.0 };
         let logical_h = paper_h + footer_h;
-
-        let footer_label = if show_page_footer {
-            Some(format!("Page {page_num} of {total_pages}"))
-        } else {
-            None
-        };
 
         let sharp_w = (paper_w * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
         let sharp_h = (logical_h * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
@@ -331,31 +683,81 @@ pub fn render_document_snapshot(
             RENDER_SUPERSAMPLE as f32,
         );
 
-        let blur_pyramid = build_page_gaussian_pyramid(
+        let base_bitmap = Arc::new(downsample_page_base_bgra(
             &sharp_bgra,
             sharp_w,
             sharp_h,
             RENDER_SUPERSAMPLE,
+            blur_config.downsample,
             BG_PREVIEW_SURROUND,
-            blur_config,
-        );
+        ));
+        let blur_pyramid = if build_pyramids {
+            Some(Arc::new(build_page_gaussian_pyramid_from_base(
+                &base_bitmap,
+                BG_PREVIEW_SURROUND,
+                blur_config,
+            )))
+        } else {
+            None
+        };
 
         let img_buf = RgbaImage::from_raw(sharp_w as u32, sharp_h as u32, sharp_bgra)
             .expect("sharp_bgra size matches sharp_w * sharp_h * 4");
         let sharp_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
 
-        rendered_pages.push(RenderedPageAsset {
+        rendered_pages.push(Arc::new(RenderedPageAsset {
+            content_hash,
+            search_seen_delta,
             logical_w: paper_w,
             logical_h,
             sharp_image,
+            base_bitmap,
             blur_pyramid,
-        });
+        }));
     }
 
     RenderedDocumentSnapshot {
         id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
         key,
         pages: rendered_pages,
+    }
+}
+
+/// Builds full-page `GaussianPyramid`s for any pages in `snapshot` that currently have
+/// `blur_pyramid == None`, preserving every existing `sharp_image` `Arc` without GPU re-upload.
+pub fn upgrade_snapshot_pyramids(
+    snapshot: &RenderedDocumentSnapshot,
+    blur_config: &ProgressiveBlurConfig,
+) -> RenderedDocumentSnapshot {
+    let pages = snapshot
+        .pages
+        .iter()
+        .map(|page| {
+            if page.blur_pyramid.is_some() {
+                page.clone()
+            } else {
+                let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
+                    &page.base_bitmap,
+                    BG_PREVIEW_SURROUND,
+                    blur_config,
+                ));
+                Arc::new(RenderedPageAsset {
+                    content_hash: page.content_hash,
+                    search_seen_delta: page.search_seen_delta,
+                    logical_w: page.logical_w,
+                    logical_h: page.logical_h,
+                    sharp_image: page.sharp_image.clone(),
+                    base_bitmap: page.base_bitmap.clone(),
+                    blur_pyramid: Some(pyr),
+                })
+            }
+        })
+        .collect();
+
+    RenderedDocumentSnapshot {
+        id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
+        key: snapshot.key.clone(),
+        pages,
     }
 }
 
@@ -2651,8 +3053,8 @@ Hello world from \textbf{Prism} local preview!
         let p0 = &snap.pages[0];
         assert_eq!(p0.logical_w, 512.0);
         assert!(p0.logical_h > 600.0);
-        assert_eq!(p0.blur_pyramid.content_w, 512);
-        assert_eq!(p0.blur_pyramid.levels.len(), cfg.pyramid_levels);
+        assert_eq!(p0.blur_pyramid.as_ref().unwrap().content_w, 512);
+        assert_eq!(p0.blur_pyramid.as_ref().unwrap().levels.len(), cfg.pyramid_levels);
     }
 
     #[test]
@@ -2737,8 +3139,11 @@ Hello world from \textbf{Prism} local preview!
             key,
             &cfg,
         );
-        let pyramids: Vec<&GaussianPyramid> =
-            snap.pages.iter().map(|p| &p.blur_pyramid).collect();
+        let pyramids: Vec<&GaussianPyramid> = snap
+            .pages
+            .iter()
+            .map(|p| p.blur_pyramid.as_deref().unwrap())
+            .collect();
         let placements = [PagePlacement {
             page_index: 0,
             bounds: [16.0, 20.0, snap.pages[0].logical_w, snap.pages[0].logical_h],
@@ -2842,5 +3247,123 @@ Hello world from \textbf{Prism} local preview!
         );
         let top_left = snap.pages[0].sharp_image.as_bytes(0).unwrap();
         assert_eq!(&top_left[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn incremental_render_reuses_unchanged_pages_and_defers_pyramids_safely() {
+        let make_doc = |p1_word: &str| {
+            let mut tex = format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\n\\section{{First}}\nHello {p1_word}.\n\\begin{{itemize}}\n"
+            );
+            for i in 0..55 {
+                tex.push_str(&format!(
+                    "\\item Entry {i}: Sample line to force pagination onto a second page reliably.\n"
+                ));
+            }
+            tex.push_str("\\end{itemize}\n\\end{document}");
+            compile_project(
+                Path::new("."),
+                "main.tex",
+                &tex,
+                &["main.tex".to_string()],
+                TexEngine::PdfLaTeX,
+                false,
+            )
+        };
+
+        let comp1 = make_doc("alpha");
+        let pages1 = crate::components::pdf_preview::paginate_blocks(
+            &comp1.doc.blocks,
+            &comp1.doc.style,
+            PageSize::Letter,
+            0,
+        );
+        assert!(pages1.len() >= 2, "expected >=2 pages, got {}", pages1.len());
+
+        let cfg = ProgressiveBlurConfig::default();
+        let key1 = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap1 = Arc::new(render_document_snapshot_incremental(
+            Path::new("."),
+            &comp1,
+            &pages1,
+            key1.clone(),
+            &cfg,
+            None,
+            true,
+        ));
+        assert!(snap1.pages.iter().all(|p| p.blur_pyramid.is_some()));
+
+        let comp2 = make_doc("beta");
+        let pages2 = crate::components::pdf_preview::paginate_blocks(
+            &comp2.doc.blocks,
+            &comp2.doc.style,
+            PageSize::Letter,
+            0,
+        );
+        assert_eq!(pages1.len(), pages2.len());
+
+        let mut key2 = key1.clone();
+        key2.compile_revision = 2;
+        let snap2 = Arc::new(render_document_snapshot_incremental(
+            Path::new("."),
+            &comp2,
+            &pages2,
+            key2,
+            &cfg,
+            Some(&snap1),
+            false,
+        ));
+
+        // Page 1 changed -> re-rendered with blur_pyramid deferred (None)
+        assert!(!Arc::ptr_eq(&snap1.pages[0], &snap2.pages[0]));
+        assert!(snap2.pages[0].blur_pyramid.is_none());
+        // Last page unchanged -> exact Arc reused (0ms, pyramid preserved)
+        let last = snap1.pages.len() - 1;
+        assert!(Arc::ptr_eq(&snap1.pages[last], &snap2.pages[last]));
+
+        // Idle upgrade builds missing pyramids while preserving sharp_image Arc (no GPU re-upload)
+        let snap2_upgraded = Arc::new(upgrade_snapshot_pyramids(&snap2, &cfg));
+        assert!(snap2_upgraded.pages[0].blur_pyramid.is_some());
+        assert!(Arc::ptr_eq(
+            &snap2.pages[0].sharp_image,
+            &snap2_upgraded.pages[0].sharp_image
+        ));
+
+        // Cache eviction must NOT enqueue sharp_images still referenced by remaining snapshots
+        let mut cache = PreviewRenderCache::new();
+        cache.insert(snap1.clone());
+        cache.insert(snap2_upgraded.clone());
+        // Insert rev=4 to evict stale rev=1 (`snap1`), while `snap2_upgraded` (rev=2) stays?
+        // Actually rev=4 makes rev=2 stale too (`4 - 2 > 1`), so test rev=3 keeping rev=2 alive.
+        let mut key3 = snap2.key.clone();
+        key3.compile_revision = 3;
+        let snap3 = Arc::new(render_document_snapshot_incremental(
+            Path::new("."),
+            &comp2,
+            &pages2,
+            key3,
+            &cfg,
+            Some(&snap2_upgraded),
+            true,
+        ));
+        let shared_last_img = snap2_upgraded.pages[last].sharp_image.clone();
+        cache.insert(snap3);
+        assert!(
+            cache
+                .pending_drop
+                .iter()
+                .all(|img| !Arc::ptr_eq(img, &shared_last_img)),
+            "must not drop GPU image still reused by active snapshot"
+        );
     }
 }
