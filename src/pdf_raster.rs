@@ -915,7 +915,6 @@ pub fn render_document_snapshot_incremental(
             );
         }
         let search_seen_delta = search_state.seen.saturating_sub(search_seen_before);
-        let text_lines = Arc::new(build_rendered_text_lines(&cmds, font_measurer));
 
         let paper_h = (cur_y + pad_y).max(paper_min_h);
         let footer_h = if show_page_footer { 24.0 } else { 0.0 };
@@ -923,7 +922,7 @@ pub fn render_document_snapshot_incremental(
 
         let sharp_w = (paper_w * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
         let sharp_h = (logical_h * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
-        let sharp_bgra = paint_page_bgra(
+        let (sharp_bgra, painted_text_lines) = paint_page_bgra(
             sharp_w,
             sharp_h,
             paper_w,
@@ -931,6 +930,9 @@ pub fn render_document_snapshot_incremental(
             footer_label.as_deref(),
             &cmds,
             RENDER_SUPERSAMPLE as f32,
+        );
+        let text_lines = Arc::new(
+            painted_text_lines.unwrap_or_else(|| build_rendered_text_lines(&cmds, font_measurer)),
         );
 
         let base_bitmap = Arc::new(downsample_page_base_bgra(
@@ -2684,7 +2686,7 @@ fn paint_page_bgra(
     footer_label: Option<&str>,
     cmds: &[PageDrawCmd],
     ss: f32,
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<Vec<RenderedTextLine>>) {
     let mut buf = vec![0u8; sharp_w * sharp_h * 4];
     fill_bgra_rect(
         &mut buf,
@@ -2792,7 +2794,7 @@ fn paint_page_bgra(
     }
 
     #[cfg(target_os = "windows")]
-    win32_raster::paint_text_lines_into_bgra(
+    let painted_text_lines = win32_raster::paint_text_lines_into_bgra(
         &mut buf,
         sharp_w,
         sharp_h,
@@ -2802,14 +2804,17 @@ fn paint_page_bgra(
         cmds,
         ss,
     );
+    #[cfg(not(target_os = "windows"))]
+    let painted_text_lines: Option<Vec<RenderedTextLine>> = None;
 
     // Ensure opaque alpha across the entire rendered page tile
     for px in buf.chunks_exact_mut(4) {
         px[3] = 255;
     }
-    buf
+    (buf, painted_text_lines)
 }
 
+#[allow(dead_code)]
 fn build_rendered_text_lines(
     cmds: &[PageDrawCmd],
     measurer: &mut FontMeasurer,
@@ -2945,7 +2950,7 @@ mod win32_raster {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use super::{PageDrawCmd, RasterFontFamily};
+    use super::{PageDrawCmd, RasterFontFamily, RenderedTextLine};
     use crate::theme::N450;
 
     type Hdc = *mut c_void;
@@ -3039,6 +3044,15 @@ mod win32_raster {
             lp_string: *const u16,
             c: i32,
             psize: *mut Size,
+        ) -> i32;
+        fn GetTextExtentExPointW(
+            hdc: Hdc,
+            lpsz_string: *const u16,
+            cch_string: i32,
+            n_max_extent: i32,
+            lpn_fit: *mut i32,
+            lpn_dx: *mut i32,
+            lp_size: *mut Size,
         ) -> i32;
         fn TextOutW(hdc: Hdc, x: i32, y: i32, lp_string: *const u16, c: i32) -> i32;
         fn GdiFlush() -> i32;
@@ -3135,6 +3149,7 @@ mod win32_raster {
     pub struct Win32FontMeasurer {
         hdc: Hdc,
         cache: FontCache,
+        #[allow(dead_code)]
         char_widths: HashMap<(RasterFontFamily, i32, bool, bool, char), f32>,
     }
 
@@ -3148,6 +3163,7 @@ mod win32_raster {
             }
         }
 
+        #[allow(dead_code)]
         pub fn measure_char_width(
             &mut self,
             ch: char,
@@ -3246,19 +3262,19 @@ mod win32_raster {
         footer_label: Option<&str>,
         cmds: &[PageDrawCmd],
         ss: f32,
-    ) {
+    ) -> Option<Vec<RenderedTextLine>> {
         let has_text = footer_label.is_some()
             || cmds
                 .iter()
                 .any(|c| matches!(c, PageDrawCmd::TextLine { .. }));
         if !has_text || w == 0 || h == 0 {
-            return;
+            return Some(Vec::new());
         }
 
         unsafe {
             let hdc = CreateCompatibleDC(null_mut());
             if hdc.is_null() {
-                return;
+                return None;
             }
 
             let bmi = BitmapInfo {
@@ -3282,7 +3298,7 @@ mod win32_raster {
             let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if hbmp.is_null() || bits.is_null() {
                 DeleteDC(hdc);
-                return;
+                return None;
             }
 
             let old_bmp = SelectObject(hdc, hbmp);
@@ -3291,18 +3307,25 @@ mod win32_raster {
 
             SetBkMode(hdc, TRANSPARENT);
             let mut font_cache = FontCache::new();
+            let mut rendered_lines = Vec::new();
 
             for cmd in cmds {
                 let PageDrawCmd::TextLine { x, y, runs } = cmd else {
                     continue;
                 };
                 let mut cur_x = (*x * ss).round() as i32;
+                let line_start_logical = (cur_x as f32) / ss;
                 let line_y = (*y * ss).round() as i32;
+                let mut line_text = String::new();
+                let mut char_x = vec![line_start_logical];
+                let mut char_bytes = vec![0usize];
+                let mut max_fs = 0.0f32;
 
                 for run in runs {
                     if run.text.is_empty() {
                         continue;
                     }
+                    max_fs = max_fs.max(run.font_size);
                     let px_h = (run.font_size * ss).round().max(6.0) as i32;
                     let hf = font_cache.get_or_create(
                         run.font_family,
@@ -3324,7 +3347,23 @@ mod win32_raster {
                     };
                     let utf16: Vec<u16> = draw_text.encode_utf16().collect();
                     let mut sz = Size { cx: 0, cy: 0 };
-                    GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+                    let mut dx_buf = vec![0i32; utf16.len()];
+                    let got_extents = if utf16.is_empty() {
+                        false
+                    } else {
+                        GetTextExtentExPointW(
+                            hdc,
+                            utf16.as_ptr(),
+                            utf16.len() as i32,
+                            i32::MAX,
+                            null_mut(),
+                            dx_buf.as_mut_ptr(),
+                            &mut sz,
+                        ) != 0
+                    };
+                    if !got_extents && !utf16.is_empty() {
+                        GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+                    }
 
                     if let Some(bg) = run.bg_rgb {
                         super::fill_bgra_rect(
@@ -3370,7 +3409,36 @@ mod win32_raster {
                     }
 
                     SelectObject(hdc, old_font);
+
+                    let total_u16 = utf16.len().max(1);
+                    let mut utf16_end = 0usize;
+                    for ch in draw_text.chars() {
+                        utf16_end += ch.len_utf16();
+                        let dx_px = if got_extents {
+                            dx_buf[utf16_end.saturating_sub(1).min(dx_buf.len() - 1)]
+                        } else {
+                            ((sz.cx as f32) * (utf16_end as f32 / total_u16 as f32)).round() as i32
+                        };
+                        line_text.push(ch);
+                        char_x.push((cur_x + dx_px) as f32 / ss);
+                        char_bytes.push(line_text.len());
+                    }
+
                     cur_x += sz.cx;
+                }
+
+                if !line_text.is_empty() && max_fs > 0.0 {
+                    let logical_w = ((cur_x as f32) / ss - line_start_logical).max(0.0);
+                    rendered_lines.push(RenderedTextLine {
+                        x: line_start_logical,
+                        y: *y,
+                        w: logical_w,
+                        h: max_fs * 1.28,
+                        font_size: max_fs,
+                        text: line_text,
+                        char_x,
+                        char_bytes,
+                    });
                 }
             }
 
@@ -3409,6 +3477,7 @@ mod win32_raster {
             SelectObject(hdc, old_bmp);
             DeleteObject(hbmp);
             DeleteDC(hdc);
+            Some(rendered_lines)
         }
     }
 }
@@ -3912,5 +3981,55 @@ Second line of text here.
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hit_test_at_exact_word_right_edge_includes_last_letter() {
+        let tex = "\\documentclass{article}\n\\begin{document}\nHello Prism world.\n\\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key,
+            &cfg,
+        );
+        let page = &snap.pages[0];
+        let line_idx = page
+            .text_lines
+            .iter()
+            .position(|l| l.text.contains("Prism"))
+            .unwrap();
+        let line = &page.text_lines[line_idx];
+        for pair in line.char_x.windows(2) {
+            assert!(pair[1] >= pair[0], "char_x must be monotonic: {:?}", line.char_x);
+        }
+        let start_c = line.text.find("Prism").unwrap();
+        let end_c = start_c + "Prism".len();
+        let hit_a = page.hit_test_char(line.char_x[start_c], line.y + line.h * 0.5).unwrap();
+        let hit_b = page.hit_test_char(line.char_x[end_c], line.y + line.h * 0.5).unwrap();
+        assert_eq!(hit_a, (line_idx, start_c));
+        assert_eq!(hit_b, (line_idx, end_c));
+        let sel = page.extract_selection(hit_a, hit_b).unwrap();
+        assert_eq!(sel.selected_text, "Prism");
     }
 }

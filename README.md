@@ -1,6 +1,8 @@
-# Prism Local
-
-A local-first desktop LaTeX editor and live HiDPI PDF preview workspace built with **Rust** and **GPUI**.
+<div align="center">
+  <img src="assets/prism_logo.png" alt="Prism Local Logo" width="96" height="96" />
+  <h1>Prism Local</h1>
+  <p>A local-first desktop LaTeX editor and live HiDPI PDF preview workspace built with <strong>Rust</strong> and <strong>GPUI</strong>.</p>
+</div>
 
 ## Features
 

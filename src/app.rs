@@ -1932,12 +1932,21 @@ impl PrismApp {
 
     fn on_root_mouse_up(
         &mut self,
-        _: &MouseUpEvent,
+        event: &MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let finished_drag = if let AppScreen::Workspace(w) = &mut self.screen {
             w.dragging_splitter = None;
+            if let Some(drag) = w.pdf_selection_drag.as_ref() {
+                let win_w = f32::from(window.bounds().size.width);
+                if let Some(hit) =
+                    Self::hit_test_preview_page_pos(w, drag.page_idx, event.position, win_w, cx)
+                    && let Some(d) = w.pdf_selection_drag.as_mut()
+                {
+                    d.focus = hit;
+                }
+            }
             w.pdf_selection_drag.take()
         } else {
             None
