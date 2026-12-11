@@ -7,7 +7,10 @@ use chrono::Utc;
 use image::{ImageBuffer, Rgb, RgbImage};
 use uuid::Uuid;
 
-use crate::models::{ProjectData, ProjectMeta, ProjectSummary, TexEngine, VersionSnapshot};
+use crate::models::{
+    AppSettings, ProjectData, ProjectMeta, ProjectSummary, TexEngine, VersionSnapshot,
+};
+use crate::secure_store::SecureStore;
 
 pub const EXAMPLE_MAIN_TEX: &str = r#"
 \documentclass[11pt]{article}
@@ -131,6 +134,39 @@ impl LocalStorage {
 
     pub fn open_default() -> Result<Self> {
         Self::new(Self::default_root())
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.root_dir.join("settings.json")
+    }
+
+    pub fn secrets_path(&self) -> PathBuf {
+        self.root_dir.join("secrets.enc")
+    }
+
+    pub fn secure_store(&self) -> SecureStore {
+        SecureStore::new(self.secrets_path())
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let path = self.settings_path();
+        if !path.exists() {
+            return AppSettings::default();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let json = serde_json::to_string_pretty(settings)?;
+        fs::write(self.settings_path(), json)?;
+        Ok(())
     }
 
     fn index_path(&self) -> PathBuf {
@@ -815,6 +851,32 @@ mod tests {
         assert!(restored.contains("Untitled Document"));
 
         storage.delete_project(&dup.summary.id).unwrap();
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn settings_roundtrip_never_writes_api_key() {
+        let tmp = std::env::temp_dir().join(format!("prism_settings_test_{}", Uuid::new_v4()));
+        let storage = LocalStorage::new(tmp.clone()).unwrap();
+
+        let mut s = AppSettings::default();
+        s.default_tex_engine = TexEngine::XeLaTeX;
+        s.default_word_wrap = true;
+        s.ai_provider = crate::models::AiProvider::OpenAiCompatible;
+        s.ai_model = "gpt-4o".to_string();
+        s.ai_base_url = "https://openrouter.ai/api/v1".to_string();
+        s.ai_max_tokens = Some(4096);
+        s.ai_temperature = 0.2;
+        s.default_export_dir = r"C:\exports\papers".to_string();
+        s.pdf_download_dir = r"C:\exports\pdfs".to_string();
+        storage.save_settings(&s).unwrap();
+
+        let raw = fs::read_to_string(storage.settings_path()).unwrap();
+        assert!(!raw.contains("api_key"));
+
+        let loaded = storage.load_settings();
+        assert_eq!(loaded, s);
+
         let _ = fs::remove_dir_all(tmp);
     }
 }

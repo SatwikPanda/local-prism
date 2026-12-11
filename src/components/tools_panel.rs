@@ -9,6 +9,7 @@ use crate::models::{
     CommentFilter, CommentItem, DiagnosticItem, DiagnosticSeverity, DocumentStats, ToolsTab,
     VersionSnapshot, format_relative_long,
 };
+use crate::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
 use crate::theme::{
     ACCENT_ERROR, ACCENT_WARNING, AVATAR_RED, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50,
     N600, N700, N800, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, radius_pill,
@@ -37,6 +38,7 @@ pub fn render_tools_panel(
     comment_draft_input: &Entity<TextInput>,
     show_add_comment: bool,
     diagnostics: &[DiagnosticItem],
+    scroller: SmoothScrollHandle,
     actions: ToolsPanelActions,
 ) -> Div {
     let on_select_tab = actions.on_select_tab;
@@ -142,16 +144,17 @@ pub fn render_tools_panel(
                 ),
         )
         .child(
-            div()
-                .id("tools-body")
-                .flex_1()
-                .overflow_y_scroll()
-                .child(anim::slide_up_fade(
+            smooth_scroll_y(
+                "tools-body",
+                scroller,
+                div().child(anim::slide_up_fade(
                     ("tools-body-anim", active_tab as usize),
                     160,
                     8.0,
                     body,
                 )),
+            )
+            .flex_1(),
         )
 }
 

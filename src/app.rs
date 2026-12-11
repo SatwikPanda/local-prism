@@ -14,6 +14,10 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::ai::{
+    AiChatRequest, AiDocumentContext, DiscoveredModel, fetch_available_models, parse_http_url,
+    send_ai_latex_edit, test_ai_connection, validate_model_name,
+};
 use crate::anim;
 use crate::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::pdf_raster::{
@@ -21,22 +25,28 @@ use crate::pdf_raster::{
     quantize_paper_width, render_document_snapshot, render_document_snapshot_incremental,
     upgrade_snapshot_pyramids,
 };
+use crate::smooth_scroll::SmoothScrollRegistry;
 
-use crate::components::ai_dock::make_placeholder_ai_reply;
 use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
 use crate::components::pdf_preview::{
     count_pdf_search_matches_in_blocks, count_pdf_search_matches_in_pages, page_for_scroll_y,
     page_scroll_y_offset, paginate_blocks, preview_content_height,
 };
+use crate::components::settings_panel::{SettingsTab, render_settings_modal};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::titlebar::render_floating_window_controls;
 use crate::latex::compiler::{CompileResult, compile_project};
+use crate::latex::diff::{
+    DiffLine, compute_line_diff, diff_stats, format_change_log_message,
+    parse_ai_latex_edit_response,
+};
 use crate::latex::parser::{DocBlock, compute_stats, parse_outline};
 use crate::latex::source_sync::{build_safe_latex_replacement, find_editable_latex_range};
 use crate::models::{
-    ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem, DiagnosticItem, DocumentStats,
-    OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData, ProjectSummary, SidebarTab,
-    SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel, is_image_file,
+    AiProvider, AppSettings, ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem,
+    DiagnosticItem, DocumentStats, OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData,
+    ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel,
+    is_image_file,
 };
 use crate::storage::LocalStorage;
 use crate::theme::{
@@ -151,6 +161,18 @@ pub struct PreviewInlineEdit {
     pub has_pushed_undo: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingAiDiff {
+    pub file_name: String,
+    pub prompt: String,
+    pub summary: String,
+    pub proposed_text: String,
+    pub diff_lines: Vec<DiffLine>,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub source_chat_id: Option<String>,
+}
+
 pub struct WorkspaceState {
     pub project: ProjectData,
     pub sidebar_open: bool,
@@ -188,7 +210,10 @@ pub struct WorkspaceState {
     pub current_page: usize,
     pub highlighted_heading: Option<String>,
     pub preview_fullscreen: bool,
-    pub show_welcome_dock: bool,
+    pub ai_pending_chat_id: Option<String>,
+    pub ai_dock_busy: bool,
+    pub ai_dock_status: Option<String>,
+    pub pending_ai_diff: Option<PendingAiDiff>,
     pub dock_input: Entity<TextInput>,
     pub chat_tab_input: Entity<TextInput>,
     pub comment_filter: CommentFilter,
@@ -220,6 +245,8 @@ pub struct WorkspaceState {
     pub _save_task: Option<Task<()>>,
     pub _preview_render_task: Option<Task<()>>,
     pub _preview_idle_task: Option<Task<()>>,
+    pub _ai_chat_task: Option<Task<()>>,
+    pub _ai_edit_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -425,6 +452,25 @@ impl WorkspaceState {
 
 pub struct PrismApp {
     pub storage: LocalStorage,
+    pub settings: AppSettings,
+    pub ai_configured: bool,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub settings_show_api_key: bool,
+    pub settings_search_input: Entity<TextInput>,
+    pub settings_api_key_input: Entity<TextInput>,
+    pub settings_custom_model_input: Entity<TextInput>,
+    pub settings_base_url_input: Entity<TextInput>,
+    pub settings_system_prompt_input: Entity<TextInput>,
+    pub settings_export_dir_input: Entity<TextInput>,
+    pub settings_pdf_dir_input: Entity<TextInput>,
+    pub settings_draft_keys: BTreeMap<AiProvider, String>,
+    pub settings_models_loading: bool,
+    pub settings_discovered_models: BTreeMap<AiProvider, Vec<DiscoveredModel>>,
+    pub settings_models_error: Option<String>,
+    settings_models_req_seq: u64,
+    pub settings_testing_ai: bool,
+    pub settings_test_result: Option<(bool, String)>,
     pub projects: Vec<ProjectSummary>,
     pub screen: AppScreen,
     pub dashboard_view: ViewMode,
@@ -438,19 +484,44 @@ pub struct PrismApp {
     pub toast: Option<String>,
     pub screen_transition_seq: u64,
     pub toast_seq: u64,
+    pub smooth_scrolls: SmoothScrollRegistry,
     _toast_task: Option<Task<()>>,
+    _ai_test_task: Option<Task<()>>,
+    _ai_models_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
 }
 
 impl PrismApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let storage = LocalStorage::open_default().expect("failed to initialize local storage");
+        let settings = storage.load_settings();
+        let ai_configured = !settings.ai_provider.requires_api_key()
+            || storage.secure_store().has_api_key(settings.ai_provider);
         let projects = storage
             .load_or_seed_projects()
             .expect("failed to load or seed projects");
 
         let search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(13.5));
         let modal_input = cx.new(|cx| TextInput::new(cx, "Enter value...").with_font_size(14.0));
+        let settings_search_input =
+            cx.new(|cx| TextInput::new(cx, "Search settings").with_font_size(12.5));
+        let settings_api_key_input = cx.new(|cx| {
+            TextInput::new(cx, "Paste API key...")
+                .with_font_size(13.0)
+                .with_masked(true)
+        });
+        let settings_custom_model_input =
+            cx.new(|cx| TextInput::new(cx, "Type or select a model ID below").with_font_size(13.0));
+        let settings_base_url_input =
+            cx.new(|cx| TextInput::new(cx, "https://...").with_font_size(13.0));
+        let settings_system_prompt_input = cx.new(|cx| {
+            TextInput::new(cx, "Optional instructions for LaTeX style or tone...")
+                .with_font_size(13.0)
+        });
+        let settings_export_dir_input =
+            cx.new(|cx| TextInput::new(cx, "Default: Downloads folder").with_font_size(13.0));
+        let settings_pdf_dir_input =
+            cx.new(|cx| TextInput::new(cx, "Default: Downloads folder").with_font_size(13.0));
 
         let sub_search = cx.subscribe(&search_input, |_, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Change) {
@@ -465,9 +536,56 @@ impl PrismApp {
             }
             _ => {}
         });
+        let sub_settings_search =
+            cx.subscribe(&settings_search_input, |_, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let sub_model_in =
+            cx.subscribe(&settings_custom_model_input, |_, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Change) {
+                    cx.notify();
+                }
+            });
+        let sub_key_in =
+            cx.subscribe(&settings_api_key_input, |this, _, ev: &TextInputEvent, cx| {
+                match ev {
+                    TextInputEvent::Change => cx.notify(),
+                    TextInputEvent::Submit(_) => this.fetch_models_for_settings(cx),
+                    TextInputEvent::Cancel => {}
+                }
+            });
+        let sub_url_in =
+            cx.subscribe(&settings_base_url_input, |this, _, ev: &TextInputEvent, cx| {
+                match ev {
+                    TextInputEvent::Change => cx.notify(),
+                    TextInputEvent::Submit(_) => this.fetch_models_for_settings(cx),
+                    TextInputEvent::Cancel => {}
+                }
+            });
 
         Self {
             storage,
+            settings,
+            ai_configured,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            settings_show_api_key: false,
+            settings_search_input,
+            settings_api_key_input,
+            settings_custom_model_input,
+            settings_base_url_input,
+            settings_system_prompt_input,
+            settings_export_dir_input,
+            settings_pdf_dir_input,
+            settings_draft_keys: BTreeMap::new(),
+            settings_models_loading: false,
+            settings_discovered_models: BTreeMap::new(),
+            settings_models_error: None,
+            settings_models_req_seq: 0,
+            settings_testing_ai: false,
+            settings_test_result: None,
             projects,
             screen: AppScreen::Dashboard,
             dashboard_view: ViewMode::List,
@@ -481,8 +599,18 @@ impl PrismApp {
             toast: None,
             screen_transition_seq: 0,
             toast_seq: 0,
+            smooth_scrolls: SmoothScrollRegistry::default(),
             _toast_task: None,
-            _app_subscriptions: vec![sub_search, sub_modal],
+            _ai_test_task: None,
+            _ai_models_task: None,
+            _app_subscriptions: vec![
+                sub_search,
+                sub_modal,
+                sub_settings_search,
+                sub_model_in,
+                sub_key_in,
+                sub_url_in,
+            ],
         }
     }
 
@@ -540,12 +668,401 @@ impl PrismApp {
             AppScreen::Workspace(w) => w.project.summary.id.clone(),
             AppScreen::Dashboard => return,
         };
-        let default_dir = dirs::download_dir()
-            .or_else(dirs::desktop_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
+        let default_dir = self
+            .settings
+            .resolved_export_dir()
             .to_string_lossy()
             .to_string();
         self.open_modal(ActiveModal::ExportProject(pid), &default_dir, window, cx);
+    }
+
+    pub fn open_settings(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.settings_tab = tab;
+        self.settings_show_api_key = false;
+        self.settings_testing_ai = false;
+        self.settings_test_result = None;
+        self._ai_test_task = None;
+
+        let keys_map = self.storage.secure_store().load_all_provider_keys();
+        let active_provider = self.settings.ai_provider;
+        let saved_key = keys_map
+            .get(&active_provider)
+            .cloned()
+            .unwrap_or_default();
+        self.ai_configured = !active_provider.requires_api_key() || !saved_key.is_empty();
+        self.settings_draft_keys = keys_map;
+
+        self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.settings_api_key_input.update(cx, |ti, cx| {
+            ti.set_masked(true, cx);
+            ti.set_text(saved_key, cx);
+        });
+        let model = self.settings.resolved_ai_model();
+        self.settings_custom_model_input
+            .update(cx, |ti, cx| ti.set_text(model, cx));
+        let base_url = self.settings.resolved_ai_base_url();
+        self.settings_base_url_input
+            .update(cx, |ti, cx| ti.set_text(base_url, cx));
+        let sys_prompt = self.settings.ai_system_prompt.clone();
+        self.settings_system_prompt_input
+            .update(cx, |ti, cx| ti.set_text(sys_prompt, cx));
+        let export_dir = self.settings.default_export_dir.clone();
+        self.settings_export_dir_input
+            .update(cx, |ti, cx| ti.set_text(export_dir, cx));
+        let pdf_dir = self.settings.pdf_download_dir.clone();
+        self.settings_pdf_dir_input
+            .update(cx, |ti, cx| ti.set_text(pdf_dir, cx));
+
+        if tab == SettingsTab::Models && !self.ai_configured {
+            window.focus(&self.settings_api_key_input.focus_handle(cx));
+        }
+
+        self.settings_open = true;
+        if tab == SettingsTab::Models {
+            self.fetch_models_for_settings(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn select_settings_ai_provider(&mut self, next: AiProvider, cx: &mut Context<Self>) {
+        let old = self.settings.ai_provider;
+        if old == next {
+            return;
+        }
+
+        let current_key = self.settings_api_key_input.read(cx).text().trim().to_string();
+        if current_key.is_empty() {
+            self.settings_draft_keys.remove(&old);
+        } else {
+            self.settings_draft_keys.insert(old, current_key);
+        }
+
+        self.settings.ai_provider = next;
+
+        let cur_url = self.settings_base_url_input.read(cx).text().trim().to_string();
+        if cur_url.is_empty()
+            || AiProvider::all()
+                .iter()
+                .any(|p| p.default_base_url() == cur_url)
+        {
+            self.settings.ai_base_url.clear();
+            self.settings_base_url_input
+                .update(cx, |ti, cx| ti.set_text(next.default_base_url().to_string(), cx));
+        }
+
+        let cur_model = self
+            .settings_custom_model_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let matches_old_discovered = self
+            .settings_discovered_models
+            .get(&old)
+            .map(|list| list.iter().any(|m| m.id == cur_model))
+            .unwrap_or(false);
+        if cur_model.is_empty() || cur_model == old.default_model() || matches_old_discovered {
+            let next_first = self
+                .settings_discovered_models
+                .get(&next)
+                .and_then(|list| list.first().map(|m| m.id.clone()))
+                .unwrap_or_default();
+            self.settings.ai_model = next_first.clone();
+            self.settings_custom_model_input
+                .update(cx, |ti, cx| ti.set_text(next_first, cx));
+        }
+
+        let next_key = self
+            .settings_draft_keys
+            .get(&next)
+            .cloned()
+            .unwrap_or_default();
+        self.settings_api_key_input
+            .update(cx, |ti, cx| ti.set_text(next_key, cx));
+        self.settings_test_result = None;
+        self.settings_models_error = None;
+        self.fetch_models_for_settings(cx);
+        cx.notify();
+    }
+
+    pub fn fetch_models_for_settings(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let base_url_raw = self.settings_base_url_input.read(cx).text().trim().to_string();
+        let base_url = if base_url_raw.is_empty() {
+            provider.default_base_url().to_string()
+        } else {
+            base_url_raw
+        };
+        let api_key_raw = self.settings_api_key_input.read(cx).text().trim().to_string();
+        let api_key = (!api_key_raw.is_empty()).then_some(api_key_raw);
+
+        let is_local_host = parse_http_url(&base_url)
+            .map(|p| {
+                matches!(
+                    p.host.to_ascii_lowercase().as_str(),
+                    "localhost" | "127.0.0.1" | "::1"
+                )
+            })
+            .unwrap_or(false);
+
+        if provider.requires_api_key() && api_key.is_none() && !is_local_host {
+            self.settings_models_req_seq = self.settings_models_req_seq.wrapping_add(1);
+            self.settings_models_loading = false;
+            self.settings_models_error = None;
+            self._ai_models_task = None;
+            cx.notify();
+            return;
+        }
+
+        self.settings_models_req_seq = self.settings_models_req_seq.wrapping_add(1);
+        let seq = self.settings_models_req_seq;
+        self.settings_models_loading = true;
+        self.settings_models_error = None;
+        cx.notify();
+
+        self._ai_models_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_available_models(provider, &base_url, api_key.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.settings_open || this.settings_models_req_seq != seq {
+                    return;
+                }
+                this.settings_models_loading = false;
+                match res {
+                    Ok(models) => {
+                        this.settings_models_error = None;
+                        let current_model = this
+                            .settings_custom_model_input
+                            .read(cx)
+                            .text()
+                            .trim()
+                            .to_string();
+                        if current_model.is_empty() && let Some(first) = models.first() {
+                            this.settings.ai_model = first.id.clone();
+                            this.settings_custom_model_input
+                                .update(cx, |ti, cx| ti.set_text(first.id.clone(), cx));
+                        }
+                        this.settings_discovered_models.insert(provider, models);
+                    }
+                    Err(e) => {
+                        this.settings_models_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_show_api_key = false;
+        self.settings_testing_ai = false;
+        self.settings_test_result = None;
+        self.settings_models_loading = false;
+        self.settings_models_error = None;
+        self.settings_models_req_seq = self.settings_models_req_seq.wrapping_add(1);
+        self._ai_test_task = None;
+        self._ai_models_task = None;
+        self.settings_draft_keys.clear();
+        self.settings = self.storage.load_settings();
+        self.ai_configured = !self.settings.ai_provider.requires_api_key()
+            || self
+                .storage
+                .secure_store()
+                .has_api_key(self.settings.ai_provider);
+        self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.settings_api_key_input.update(cx, |ti, cx| {
+            ti.set_masked(true, cx);
+            ti.clear(cx);
+        });
+        cx.notify();
+    }
+
+    pub fn save_settings_from_modal(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let model_raw = self.settings_custom_model_input.read(cx).text().trim().to_string();
+        let validated_model = if model_raw.is_empty() {
+            String::new()
+        } else {
+            match validate_model_name(provider, &model_raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.settings_test_result = Some((false, e.to_string()));
+                    self.settings_tab = SettingsTab::Models;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let base_url_raw = self
+            .settings_base_url_input
+            .read(cx)
+            .text()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let stored_base_url = if base_url_raw.is_empty() || base_url_raw == provider.default_base_url()
+        {
+            String::new()
+        } else {
+            if let Err(e) = parse_http_url(&base_url_raw) {
+                self.settings_test_result = Some((false, e.to_string()));
+                self.settings_tab = SettingsTab::Models;
+                cx.notify();
+                return;
+            }
+            base_url_raw
+        };
+
+        self.settings.ai_model = validated_model;
+        self.settings.ai_base_url = stored_base_url;
+        self.settings.ai_system_prompt = self
+            .settings_system_prompt_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.settings.default_export_dir = self
+            .settings_export_dir_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.settings.pdf_download_dir = self
+            .settings_pdf_dir_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+
+        if let Err(e) = self.storage.save_settings(&self.settings) {
+            self.show_toast(format!("Failed to save settings: {e}"), cx);
+            return;
+        }
+
+        let active_key_raw = self.settings_api_key_input.read(cx).text().trim().to_string();
+        if active_key_raw.is_empty() {
+            self.settings_draft_keys.remove(&provider);
+        } else {
+            self.settings_draft_keys.insert(provider, active_key_raw);
+        }
+
+        let store = self.storage.secure_store();
+        for p in AiProvider::all() {
+            let key_opt = self
+                .settings_draft_keys
+                .get(&p)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if let Err(e) = store.set_api_key(p, key_opt) {
+                self.show_toast(format!("Failed to save credentials: {e}"), cx);
+                return;
+            }
+        }
+        self.ai_configured = !provider.requires_api_key() || store.has_api_key(provider);
+
+        let wrap_default = self.settings.default_word_wrap;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.editor.update(cx, |ed, cx| ed.set_word_wrap(wrap_default, cx));
+        }
+
+        self.settings_open = false;
+        self.settings_show_api_key = false;
+        self.settings_testing_ai = false;
+        self.settings_test_result = None;
+        self.settings_models_loading = false;
+        self.settings_models_error = None;
+        self.settings_models_req_seq = self.settings_models_req_seq.wrapping_add(1);
+        self._ai_test_task = None;
+        self._ai_models_task = None;
+        self.settings_draft_keys.clear();
+        self.settings_search_input.update(cx, |ti, cx| ti.clear(cx));
+        self.settings_api_key_input.update(cx, |ti, cx| {
+            ti.set_masked(true, cx);
+            ti.clear(cx);
+        });
+        self.show_toast("Settings saved", cx);
+        cx.notify();
+    }
+
+    pub fn clear_saved_api_key(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        if let Err(e) = self.storage.secure_store().set_api_key(provider, None) {
+            self.show_toast(format!("Failed to clear API key: {e}"), cx);
+            return;
+        }
+        self.settings_draft_keys.remove(&provider);
+        self.ai_configured = !provider.requires_api_key();
+        self.settings_test_result = None;
+        self.settings_api_key_input.update(cx, |ti, cx| ti.clear(cx));
+        self.show_toast(format!("Cleared API key for {}", provider.label()), cx);
+        cx.notify();
+    }
+
+    pub fn test_ai_settings_connection(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let api_key = self.settings_api_key_input.read(cx).text().trim().to_string();
+        let key_opt = (!api_key.is_empty()).then_some(api_key);
+        let base_url_raw = self.settings_base_url_input.read(cx).text().trim().to_string();
+        let base_url = if base_url_raw.is_empty() {
+            provider.default_base_url().to_string()
+        } else {
+            base_url_raw
+        };
+        let model = self
+            .settings_custom_model_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if model.is_empty() {
+            self.settings_test_result = Some((
+                false,
+                "Select or type a model ID first (or click Fetch models).".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.settings_testing_ai = true;
+        self.settings_test_result = None;
+        cx.notify();
+
+        self._ai_test_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    test_ai_connection(provider, &base_url, key_opt.as_deref(), &model)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_testing_ai = false;
+                this.settings_test_result = Some(match res {
+                    Ok(ok_msg) => (true, ok_msg),
+                    Err(e) => (false, e.to_string()),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn set_project_main_file(&mut self, file_name: String, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.project.summary.active_main_file = file_name;
+            let _ = self.storage.save_project_summary(&w.project.summary);
+        }
+        self.run_compile(cx);
     }
 
     pub fn confirm_modal(&mut self, cx: &mut Context<Self>) {
@@ -607,7 +1124,11 @@ impl PrismApp {
     pub fn create_and_open_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.projects.len() + 1;
         match self.storage.create_blank_project(&format!("Untitled {idx}")) {
-            Ok(data) => {
+            Ok(mut data) => {
+                if data.summary.tex_engine != self.settings.default_tex_engine {
+                    data.summary.tex_engine = self.settings.default_tex_engine;
+                    let _ = self.storage.save_project_summary(&data.summary);
+                }
                 self.refresh_projects();
                 self.open_project(&data.summary.id, window, cx);
             }
@@ -622,7 +1143,11 @@ impl PrismApp {
             "New Project".to_string()
         };
         match self.storage.create_example_project(&name) {
-            Ok(data) => {
+            Ok(mut data) => {
+                if data.summary.tex_engine != self.settings.default_tex_engine {
+                    data.summary.tex_engine = self.settings.default_tex_engine;
+                    let _ = self.storage.save_project_summary(&data.summary);
+                }
                 self.refresh_projects();
                 self.open_project(&data.summary.id, window, cx);
             }
@@ -716,7 +1241,9 @@ impl PrismApp {
             false,
         );
 
-        let editor = cx.new(|cx| LatexCodeEditor::new(cx, &main_text));
+        let editor = cx.new(|cx| {
+            LatexCodeEditor::new(cx, &main_text).with_word_wrap(self.settings.default_word_wrap)
+        });
         let file_search_input = cx.new(|cx| TextInput::new(cx, "Filter files...").with_font_size(12.5));
         let new_file_input =
             cx.new(|cx| TextInput::new(cx, "filename.tex (Enter)").with_font_size(12.5));
@@ -757,7 +1284,7 @@ impl PrismApp {
                 if let AppScreen::Workspace(w) = &mut this.screen {
                     w.dock_input.update(cx, |ti, cx| ti.clear(cx));
                 }
-                this.create_chat_with_prompt(&p, cx);
+                this.submit_inline_latex_edit(&p, None, cx);
             }
         });
         let sub_chat = cx.subscribe(&chat_tab_input, |this, _, ev: &TextInputEvent, cx| {
@@ -802,17 +1329,22 @@ impl PrismApp {
             TextInputEvent::Cancel => this.cancel_preview_edit(cx),
         });
 
-        let initial_pages = paginate_blocks(
-            &compile_result.doc.blocks,
-            &compile_result.doc.style,
-            PageSize::Letter,
-            0,
-        );
+        let initial_page_size = self.settings.default_page_size;
+        let initial_preview_layout = self.settings.default_preview_layout;
+        let initial_pages = match initial_preview_layout {
+            PreviewLayout::Continuous => Vec::new(),
+            PreviewLayout::Segmented => paginate_blocks(
+                &compile_result.doc.blocks,
+                &compile_result.doc.style,
+                initial_page_size,
+                0,
+            ),
+        };
         let initial_pages_key = PaginationCacheKey {
             compile_revision: 1,
-            page_size: PageSize::Letter,
+            page_size: initial_page_size,
             rotation_deg: 0,
-            preview_layout: PreviewLayout::Segmented,
+            preview_layout: initial_preview_layout,
         };
 
         let blur_config = ProgressiveBlurConfig::default();
@@ -841,20 +1373,23 @@ impl PrismApp {
             tools_open: false,
             tools_tab: ToolsTab::ProjectInfo,
             zoom: ZoomLevel::Fit,
-            page_size: PageSize::Letter,
-            preview_layout: PreviewLayout::Segmented,
+            page_size: initial_page_size,
+            preview_layout: initial_preview_layout,
             cached_pages: initial_pages,
             cached_pages_key: initial_pages_key,
             pdf_search_open: false,
             pdf_search_input,
             pdf_search_match_idx: 0,
-            cached_search_key: (0, PageSize::Letter, 0, PreviewLayout::Segmented, String::new()),
+            cached_search_key: (0, initial_page_size, 0, initial_preview_layout, String::new()),
             cached_search_matches: 0,
             rotation_deg: 0,
             current_page: 1,
             highlighted_heading: None,
             preview_fullscreen: false,
-            show_welcome_dock: true,
+            ai_pending_chat_id: None,
+            ai_dock_busy: false,
+            ai_dock_status: None,
+            pending_ai_diff: None,
             dock_input,
             chat_tab_input,
             comment_filter: CommentFilter::All,
@@ -886,6 +1421,8 @@ impl PrismApp {
             _save_task: None,
             _preview_render_task: None,
             _preview_idle_task: None,
+            _ai_chat_task: None,
+            _ai_edit_task: None,
             _subscriptions: vec![
                 sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ps, sub_pe,
             ],
@@ -1448,7 +1985,7 @@ impl PrismApp {
         cx.notify();
     }
 
-    pub fn submit_dock_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_dock_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let prompt = match &self.screen {
             AppScreen::Workspace(w) => w.dock_input.read(cx).text().trim().to_string(),
             _ => return,
@@ -1459,45 +1996,379 @@ impl PrismApp {
         if let AppScreen::Workspace(w) = &mut self.screen {
             w.dock_input.update(cx, |ti, cx| ti.clear(cx));
         }
-        self.create_chat_with_prompt(&prompt, cx);
-        if let AppScreen::Workspace(w) = &self.screen {
-            window.focus(&w.chat_tab_input.focus_handle(cx));
-        }
+        self.submit_inline_latex_edit(&prompt, None, cx);
     }
 
-    fn create_chat_with_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
+    fn resolve_target_tex_file(w: &mut WorkspaceState, storage: &LocalStorage) -> String {
+        if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab)
+            && !is_image_file(f)
+        {
+            return f.clone();
+        }
+        let target = if !w.project.summary.active_main_file.is_empty()
+            && !is_image_file(&w.project.summary.active_main_file)
+        {
+            w.project.summary.active_main_file.clone()
+        } else {
+            w.project
+                .files
+                .iter()
+                .find(|f| !is_image_file(f))
+                .cloned()
+                .unwrap_or_else(|| "main.tex".to_string())
+        };
+        if !w.file_buffers.contains_key(&target)
+            && let Ok(disk_text) = storage.load_file_text(&w.project.summary.id, &target)
+        {
+            w.file_buffers.insert(target.clone(), disk_text);
+        }
+        target
+    }
+
+    fn record_change_log_entry(
+        &mut self,
+        source_chat_id: Option<&str>,
+        prompt: &str,
+        entry_text: &str,
+    ) {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
-        let short_title: String = prompt.chars().take(24).collect();
-        let thread = ChatThread {
-            id: Uuid::new_v4().to_string(),
-            title: if short_title.is_empty() {
-                "New chat".to_string()
-            } else {
-                short_title
-            },
-            created_at: Utc::now(),
-            messages: vec![
-                ChatMessage {
-                    role: ChatRole::User,
-                    content: prompt.to_string(),
-                    timestamp: Utc::now(),
+
+        if let Some(cid) = source_chat_id
+            && let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == cid)
+        {
+            thread.messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: entry_text.to_string(),
+                timestamp: Utc::now(),
+            });
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
+            return;
+        }
+
+        let thread = if let Some(existing) = w
+            .project
+            .meta
+            .chats
+            .iter_mut()
+            .find(|c| c.title == "Changes")
+        {
+            existing
+        } else {
+            w.project.meta.chats.insert(
+                0,
+                ChatThread {
+                    id: Uuid::new_v4().to_string(),
+                    title: "Changes".to_string(),
+                    created_at: Utc::now(),
+                    messages: Vec::new(),
                 },
-                ChatMessage {
-                    role: ChatRole::Assistant,
-                    content: make_placeholder_ai_reply(prompt),
-                    timestamp: Utc::now(),
-                },
-            ],
+            );
+            &mut w.project.meta.chats[0]
         };
-        let tid = thread.id.clone();
-        w.project.meta.chats.insert(0, thread);
+
+        thread.messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: prompt.to_string(),
+            timestamp: Utc::now(),
+        });
+        thread.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: entry_text.to_string(),
+            timestamp: Utc::now(),
+        });
         let _ = self
             .storage
             .save_project_meta(&w.project.summary.id, &w.project.meta);
-        w.open_tabs.push(OpenTab::Chat(tid));
-        w.active_tab = w.open_tabs.len() - 1;
+    }
+
+    pub fn submit_inline_latex_edit(
+        &mut self,
+        prompt: &str,
+        source_chat_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let AppScreen::Workspace(w) = &self.screen else {
+                return;
+            };
+            if w.ai_dock_busy {
+                self.show_toast("AI is already generating changes...", cx);
+                return;
+            }
+            if w.pending_ai_diff.is_some() {
+                self.show_toast("Please accept (Yes) or decline (No) the current diff first", cx);
+                return;
+            }
+        }
+
+        let provider = self.settings.ai_provider;
+        let base_url = self.settings.resolved_ai_base_url();
+        let model = self.settings.resolved_ai_model();
+        if model.is_empty() {
+            if let AppScreen::Workspace(w) = &mut self.screen {
+                w.ai_dock_status = Some(
+                    "No AI model is selected yet. Open Settings -> Models in the left sidebar."
+                        .to_string(),
+                );
+            }
+            cx.notify();
+            return;
+        }
+
+        let api_key = match self.storage.secure_store().get_api_key(provider) {
+            Ok(Some(k)) => {
+                self.ai_configured = true;
+                Some(k)
+            }
+            Ok(None) => {
+                self.ai_configured = !provider.requires_api_key();
+                if provider.requires_api_key() {
+                    if let AppScreen::Workspace(w) = &mut self.screen {
+                        w.ai_dock_status = Some(format!(
+                            "No API key is configured for {}. Open Settings -> Models in the left sidebar.",
+                            provider.label()
+                        ));
+                    }
+                    cx.notify();
+                    return;
+                }
+                None
+            }
+            Err(e) => {
+                if let AppScreen::Workspace(w) = &mut self.screen {
+                    w.ai_dock_status = Some(format!(
+                        "Could not unlock saved credentials: {e}. Re-enter your API key in Settings -> Models."
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let settings = self.settings.clone();
+        let (project_id, target_file, original_text, request) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let target_file = Self::resolve_target_tex_file(w, &self.storage);
+            let active_is_target = matches!(
+                w.open_tabs.get(w.active_tab),
+                Some(OpenTab::File(f)) if f == &target_file
+            );
+            let original_text = if active_is_target {
+                let text = w.editor.read(cx).text().to_string();
+                w.file_buffers.insert(target_file.clone(), text.clone());
+                text
+            } else {
+                let text = w
+                    .file_buffers
+                    .get(&target_file)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(idx) = w
+                    .open_tabs
+                    .iter()
+                    .position(|t| matches!(t, OpenTab::File(f) if f == &target_file))
+                {
+                    w.active_tab = idx;
+                } else {
+                    w.open_tabs.push(OpenTab::File(target_file.clone()));
+                    w.active_tab = w.open_tabs.len() - 1;
+                }
+                w.editor.update(cx, |ed, cx| ed.set_text(&text, cx));
+                w.outline = parse_outline(&text);
+                w.stats = compute_stats(&text);
+                text
+            };
+
+            let diags = w
+                .compile_result
+                .diagnostics
+                .iter()
+                .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
+                .collect();
+
+            w.ai_dock_busy = true;
+            w.ai_dock_status = Some("Generating LaTeX changes...".to_string());
+
+            let req = AiChatRequest {
+                provider,
+                base_url,
+                api_key,
+                model,
+                temperature: settings.ai_temperature,
+                max_tokens: settings.ai_max_tokens,
+                system_prompt: settings.ai_system_prompt,
+                document_context: Some(AiDocumentContext {
+                    file_name: target_file.clone(),
+                    latex_source: original_text.clone(),
+                    diagnostics: diags,
+                }),
+                history: vec![(ChatRole::User, trimmed.to_string())],
+            };
+            (w.project.summary.id.clone(), target_file, original_text, req)
+        };
+
+        cx.notify();
+        let prompt_owned = trimmed.to_string();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { send_ai_latex_edit(&request) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let AppScreen::Workspace(w) = &mut this.screen else {
+                    return;
+                };
+                if w.project.summary.id != project_id {
+                    return;
+                }
+                w.ai_dock_busy = false;
+                w._ai_edit_task = None;
+
+                match res {
+                    Ok(raw) => {
+                        let parsed = parse_ai_latex_edit_response(&original_text, &raw);
+                        if let Some(proposed) = parsed.updated_latex
+                            && proposed.replace("\r\n", "\n")
+                                != original_text.replace("\r\n", "\n")
+                        {
+                            let diff_lines = compute_line_diff(&original_text, &proposed);
+                            let (added_lines, removed_lines) = diff_stats(&diff_lines);
+                            this.smooth_scrolls.get("ai-diff-scroll").reset();
+                            w.pending_ai_diff = Some(PendingAiDiff {
+                                file_name: target_file,
+                                prompt: prompt_owned,
+                                summary: parsed.summary,
+                                proposed_text: proposed,
+                                diff_lines,
+                                added_lines,
+                                removed_lines,
+                                source_chat_id,
+                            });
+                            w.ai_dock_status = None;
+                        } else {
+                            let reply = parsed.reply_only.unwrap_or(parsed.summary);
+                            w.ai_dock_status = Some(reply.clone());
+                            this.record_change_log_entry(
+                                source_chat_id.as_deref(),
+                                &prompt_owned,
+                                &reply,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("AI request failed: {e}");
+                        w.ai_dock_status = Some(msg.clone());
+                        this.show_toast(msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._ai_edit_task = Some(task);
+        }
+    }
+
+    pub fn accept_pending_ai_diff(&mut self, cx: &mut Context<Self>) {
+        let diff = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            match w.pending_ai_diff.take() {
+                Some(d) => d,
+                None => return,
+            }
+        };
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if let Some(idx) = w
+                .open_tabs
+                .iter()
+                .position(|t| matches!(t, OpenTab::File(f) if f == &diff.file_name))
+            {
+                w.active_tab = idx;
+            } else {
+                w.open_tabs.push(OpenTab::File(diff.file_name.clone()));
+                w.active_tab = w.open_tabs.len() - 1;
+            }
+
+            let cur_len = w.editor.read(cx).text().len();
+            let proposed = diff.proposed_text.clone();
+            w.editor.update(cx, |ed, cx| {
+                ed.replace_byte_range(0..cur_len, &proposed, true, cx);
+            });
+            w.ai_dock_status = None;
+        }
+
+        self.save_active_buffer(cx);
+        let log_entry = format_change_log_message(
+            &diff.file_name,
+            true,
+            diff.added_lines,
+            diff.removed_lines,
+            &diff.summary,
+        );
+        self.record_change_log_entry(
+            diff.source_chat_id.as_deref(),
+            &diff.prompt,
+            &log_entry,
+        );
+        self.show_toast(
+            format!(
+                "Applied changes to {} (+{} / -{})",
+                diff.file_name, diff.added_lines, diff.removed_lines
+            ),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn reject_pending_ai_diff(&mut self, cx: &mut Context<Self>) {
+        let diff = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            match w.pending_ai_diff.take() {
+                Some(d) => d,
+                None => return,
+            }
+        };
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.ai_dock_status = None;
+        }
+        let log_entry = format_change_log_message(
+            &diff.file_name,
+            false,
+            diff.added_lines,
+            diff.removed_lines,
+            &diff.summary,
+        );
+        self.record_change_log_entry(
+            diff.source_chat_id.as_deref(),
+            &diff.prompt,
+            &log_entry,
+        );
+        self.show_toast("Discarded proposed changes", cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_ai_dock_status(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.ai_dock_status = None;
+        }
         cx.notify();
     }
 
@@ -1516,31 +2387,256 @@ impl PrismApp {
     }
 
     pub fn send_chat_message(&mut self, chat_id: &str, prompt: &str, cx: &mut Context<Self>) {
-        let AppScreen::Workspace(w) = &mut self.screen else {
-            return;
+        let is_busy = match &self.screen {
+            AppScreen::Workspace(w) => w.ai_pending_chat_id.is_some(),
+            _ => return,
         };
-        if let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id) {
-            if thread.messages.is_empty() {
-                let short: String = prompt.chars().take(24).collect();
-                if !short.is_empty() {
-                    thread.title = short;
+        if is_busy {
+            self.show_toast("Please wait for the current AI reply to finish", cx);
+            return;
+        }
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id) {
+                if thread.messages.is_empty() {
+                    let short: String = prompt.chars().take(24).collect();
+                    if !short.is_empty() {
+                        thread.title = short;
+                    }
                 }
+                thread.messages.push(ChatMessage {
+                    role: ChatRole::User,
+                    content: prompt.to_string(),
+                    timestamp: Utc::now(),
+                });
+                let _ = self
+                    .storage
+                    .save_project_meta(&w.project.summary.id, &w.project.meta);
             }
-            thread.messages.push(ChatMessage {
-                role: ChatRole::User,
-                content: prompt.to_string(),
-                timestamp: Utc::now(),
-            });
-            thread.messages.push(ChatMessage {
-                role: ChatRole::Assistant,
-                content: make_placeholder_ai_reply(prompt),
-                timestamp: Utc::now(),
-            });
-            let _ = self
-                .storage
-                .save_project_meta(&w.project.summary.id, &w.project.meta);
         }
         cx.notify();
+        self.dispatch_ai_reply(chat_id.to_string(), cx);
+    }
+
+    fn dispatch_ai_reply(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let base_url = self.settings.resolved_ai_base_url();
+        let model = self.settings.resolved_ai_model();
+        if model.is_empty() {
+            if let AppScreen::Workspace(w) = &mut self.screen
+                && let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+            {
+                thread.messages.push(ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: "No AI model is selected yet. Open Settings -> Models in the left sidebar to fetch and select a model.".to_string(),
+                    timestamp: Utc::now(),
+                });
+                let _ = self
+                    .storage
+                    .save_project_meta(&w.project.summary.id, &w.project.meta);
+            }
+            cx.notify();
+            return;
+        }
+
+        let api_key = match self.storage.secure_store().get_api_key(provider) {
+            Ok(Some(k)) => {
+                self.ai_configured = true;
+                Some(k)
+            }
+            Ok(None) => {
+                self.ai_configured = !provider.requires_api_key();
+                if provider.requires_api_key() {
+                    if let AppScreen::Workspace(w) = &mut self.screen
+                        && let Some(thread) =
+                            w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+                    {
+                        thread.messages.push(ChatMessage {
+                            role: ChatRole::Assistant,
+                            content: format!(
+                                "No API key is configured for {}. Open Settings -> Models in the left sidebar to configure your model and credentials.",
+                                provider.label()
+                            ),
+                            timestamp: Utc::now(),
+                        });
+                        let _ = self
+                            .storage
+                            .save_project_meta(&w.project.summary.id, &w.project.meta);
+                    }
+                    cx.notify();
+                    return;
+                }
+                None
+            }
+            Err(e) => {
+                if let AppScreen::Workspace(w) = &mut self.screen
+                    && let Some(thread) =
+                        w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+                {
+                    thread.messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        content: format!(
+                            "Could not unlock saved credentials: {e}. Re-enter your API key in Settings -> Models."
+                        ),
+                        timestamp: Utc::now(),
+                    });
+                    let _ = self
+                        .storage
+                        .save_project_meta(&w.project.summary.id, &w.project.meta);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let settings = self.settings.clone();
+        let (project_id, target_file, original_text, last_prompt, request) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let Some(thread) = w.project.meta.chats.iter().find(|c| c.id == chat_id) else {
+                return;
+            };
+            let history: Vec<(ChatRole, String)> = thread
+                .messages
+                .iter()
+                .map(|m| (m.role, m.content.clone()))
+                .collect();
+            let last_prompt = thread
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ChatRole::User)
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+
+            let target_file = Self::resolve_target_tex_file(w, &self.storage);
+            let source = w
+                .file_buffers
+                .get(&target_file)
+                .cloned()
+                .unwrap_or_else(|| w.editor.read(cx).text().to_string());
+            let diags = w
+                .compile_result
+                .diagnostics
+                .iter()
+                .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
+                .collect();
+            let document_context = if settings.ai_include_document_context {
+                Some(AiDocumentContext {
+                    file_name: target_file.clone(),
+                    latex_source: source.clone(),
+                    diagnostics: diags,
+                })
+            } else {
+                None
+            };
+
+            w.ai_pending_chat_id = Some(chat_id.clone());
+            let pid = w.project.summary.id.clone();
+            let req = AiChatRequest {
+                provider,
+                base_url,
+                api_key,
+                model,
+                temperature: settings.ai_temperature,
+                max_tokens: settings.ai_max_tokens,
+                system_prompt: settings.ai_system_prompt,
+                document_context,
+                history,
+            };
+            (pid, target_file, source, last_prompt, req)
+        };
+
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { send_ai_latex_edit(&request) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let AppScreen::Workspace(w) = &mut this.screen else {
+                    return;
+                };
+                if w.project.summary.id != project_id {
+                    return;
+                }
+                if w.ai_pending_chat_id.as_deref() == Some(chat_id.as_str()) {
+                    w.ai_pending_chat_id = None;
+                }
+                match res {
+                    Ok(raw) => {
+                        let parsed = parse_ai_latex_edit_response(&original_text, &raw);
+                        if let Some(proposed) = parsed.updated_latex
+                            && proposed.replace("\r\n", "\n")
+                                != original_text.replace("\r\n", "\n")
+                        {
+                            let diff_lines = compute_line_diff(&original_text, &proposed);
+                            let (added_lines, removed_lines) = diff_stats(&diff_lines);
+                            if let Some(idx) = w
+                                .open_tabs
+                                .iter()
+                                .position(|t| matches!(t, OpenTab::File(f) if f == &target_file))
+                            {
+                                w.active_tab = idx;
+                            } else {
+                                w.open_tabs.push(OpenTab::File(target_file.clone()));
+                                w.active_tab = w.open_tabs.len() - 1;
+                            }
+                            w.editor.update(cx, |ed, cx| ed.set_text(&original_text, cx));
+                            w.outline = parse_outline(&original_text);
+                            w.stats = compute_stats(&original_text);
+                            this.smooth_scrolls.get("ai-diff-scroll").reset();
+                            w.pending_ai_diff = Some(PendingAiDiff {
+                                file_name: target_file,
+                                prompt: last_prompt,
+                                summary: parsed.summary,
+                                proposed_text: proposed,
+                                diff_lines,
+                                added_lines,
+                                removed_lines,
+                                source_chat_id: Some(chat_id.clone()),
+                            });
+                            w.ai_dock_status = None;
+                        } else {
+                            let reply_text = parsed.reply_only.unwrap_or(parsed.summary);
+                            if let Some(thread) =
+                                w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+                            {
+                                thread.messages.push(ChatMessage {
+                                    role: ChatRole::Assistant,
+                                    content: reply_text,
+                                    timestamp: Utc::now(),
+                                });
+                                let _ = this
+                                    .storage
+                                    .save_project_meta(&w.project.summary.id, &w.project.meta);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(thread) =
+                            w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+                        {
+                            thread.messages.push(ChatMessage {
+                                role: ChatRole::Assistant,
+                                content: format!("AI request failed: {e}"),
+                                timestamp: Utc::now(),
+                            });
+                            let _ = this
+                                .storage
+                                .save_project_meta(&w.project.summary.id, &w.project.meta);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._ai_chat_task = Some(task);
+        }
     }
 
     pub fn create_workspace_file(&mut self, name: String, cx: &mut Context<Self>) {
@@ -1640,9 +2736,8 @@ impl PrismApp {
             stem
         };
 
-        let download_dir = dirs::download_dir()
-            .or_else(dirs::desktop_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let download_dir = self.settings.resolved_pdf_dir();
+        let _ = std::fs::create_dir_all(&download_dir);
         let out_path = download_dir.join(format!("{file_stem}.pdf"));
 
         match crate::latex::pdf_export::export_project_pdf(
@@ -1764,7 +2859,7 @@ impl PrismApp {
         }
     }
 
-    pub fn trigger_ai_fix_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trigger_ai_fix_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let summary = match &self.screen {
             AppScreen::Workspace(w) => {
                 if w.compile_result.diagnostics.is_empty() {
@@ -1781,29 +2876,27 @@ impl PrismApp {
             }
             _ => return,
         };
-        self.create_chat_with_prompt(&summary, cx);
-        if let AppScreen::Workspace(w) = &self.screen {
-            window.focus(&w.chat_tab_input.focus_handle(cx));
-        }
+        self.submit_inline_latex_edit(&summary, None, cx);
     }
 
     pub fn trigger_ai_fix_one(
         &mut self,
         diag: &DiagnosticItem,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let prompt = format!("Fix {} at {}:{}: {}", "issue", diag.file, diag.line, diag.message);
-        self.create_chat_with_prompt(&prompt, cx);
-        if let AppScreen::Workspace(w) = &self.screen {
-            window.focus(&w.chat_tab_input.focus_handle(cx));
-        }
+        self.submit_inline_latex_edit(&prompt, None, cx);
     }
 
     fn on_close_overlay(&mut self, _: &AppCloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.modal = None;
         self.toast = None;
+        if self.settings_open {
+            self.close_settings(cx);
+            return;
+        }
         if let AppScreen::Workspace(w) = &self.screen
             && w.active_preview_edit.is_some()
         {
@@ -2753,6 +3846,7 @@ impl Render for PrismApp {
         }
         self.ensure_preview_rendered(window, cx);
         let window_width = f32::from(window.bounds().size.width);
+        let window_height = f32::from(window.bounds().size.height);
         let main_view = match &self.screen {
             AppScreen::Dashboard => render_dashboard(self, cx),
             AppScreen::Workspace(ws) => render_workspace(self, ws, window_width, cx),
@@ -2764,6 +3858,7 @@ impl Render for PrismApp {
         };
 
         let modal_el = render_modal(self, cx);
+        let settings_el = render_settings_modal(self, window_width, window_height, cx);
         let toast_text = self.toast.clone();
         let (light_top_right, controls_top, controls_right) = match &self.screen {
             AppScreen::Dashboard => (false, 26.0, 20.0),
@@ -2804,6 +3899,7 @@ impl Render for PrismApp {
             ))
             .when_some(overlay, |d, ov| d.child(ov))
             .when_some(modal_el, |d, m| d.child(m))
+            .when_some(settings_el, |d, s| d.child(s))
             .when_some(toast_text, |d, msg| {
                 let toast_el = div()
                     .absolute()

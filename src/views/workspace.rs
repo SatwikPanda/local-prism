@@ -7,22 +7,26 @@ use gpui::{
 
 use crate::anim;
 use crate::app::{
-    ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PrismApp, SplitterKind,
-    WorkspaceState, clamp_right_pane_width,
+    ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PendingAiDiff, PrismApp,
+    SplitterKind, WorkspaceState, clamp_right_pane_width,
 };
 use crate::assets::icon;
 use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
 use crate::components::pdf_preview::{
     PdfPreviewActions, PdfPreviewViewState, PreviewInlineEditView, render_pdf_preview,
 };
+use crate::components::settings_panel::SettingsTab;
 use crate::components::tools_panel::{ToolsPanelActions, render_tools_panel};
+use crate::latex::diff::DiffLineKind;
 use crate::models::{
     OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
 };
+use crate::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
 use crate::theme::{
-    BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE, BORDER_DIVIDER, BORDER_INPUT,
-    N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG,
-    TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color, menu_shadow, radius_pill,
+    ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
+    BORDER_DIVIDER, BORDER_INPUT, FONT_MONO, N50, N150, N700, N800, N900, TEXT_PRIMARY,
+    TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color,
+    color_alpha, menu_shadow, radius_pill,
 };
 use crate::views::dashboard::menu_row;
 
@@ -108,19 +112,31 @@ pub fn render_workspace(
                                     .find(|c| c.id == chat_id)
                                     .map(|c| c.messages.clone())
                                     .unwrap_or_default();
+                                let is_loading =
+                                    ws.ai_pending_chat_id.as_deref() == Some(chat_id.as_str());
+                                let model_badge = app.settings.active_model_label();
                                 let cid1 = chat_id.clone();
                                 let cid2 = chat_id.clone();
                                 let e1 = app_entity.clone();
                                 let e2 = app_entity.clone();
                                 let e3 = app_entity.clone();
+                                let e4 = app_entity.clone();
                                 render_chat_tab_view(
                                     &msgs,
                                     &ws.chat_tab_input,
+                                    &model_badge,
+                                    app.ai_configured,
+                                    is_loading,
+                                    app.smooth_scrolls.get("chat-messages-scroll"),
                                     ChatTabActions {
                                         on_review_paper: Rc::new(move |_, cx| {
                                             let cid = cid1.clone();
                                             e1.update(cx, |this, cx| {
-                                                this.send_chat_message(&cid, "Review paper", cx);
+                                                this.send_chat_message(
+                                                    &cid,
+                                                    "Review this LaTeX paper for clarity, structure, mathematical notation, and LaTeX issues, and suggest concrete improvements.",
+                                                    cx,
+                                                );
                                             });
                                         }),
                                         on_submit: Rc::new(move |_, cx| {
@@ -132,12 +148,18 @@ pub fn render_workspace(
                                         on_attach: Rc::new(move |_, cx| {
                                             e3.update(cx, |this, cx| {
                                                 this.show_toast(
-                                                    "AI attachments are a placeholder in local Prism",
+                                                    "Open any project .tex file in a tab to include it as AI context",
                                                     cx,
                                                 );
                                             });
                                         }),
+                                        on_open_ai_settings: Rc::new(move |w, cx| {
+                                            e4.update(cx, |this, cx| {
+                                                this.open_settings(SettingsTab::Models, w, cx);
+                                            });
+                                        }),
                                     },
+                                    cx,
                                 )
                             } else if let Some(img_name) = active_image_file {
                                 let full_path = project_dir.join(&img_name);
@@ -168,34 +190,68 @@ pub fn render_workspace(
                                             .text_color(color(TEXT_TERTIARY))
                                             .child(img_name),
                                     )
+                            } else if let Some(diff) = ws.pending_ai_diff.as_ref().filter(|d| {
+                                matches!(&active_tab_item, Some(OpenTab::File(f)) if f == &d.file_name)
+                            }) {
+                                render_inline_diff_view(
+                                    diff,
+                                    app.smooth_scrolls.get("ai-diff-scroll"),
+                                    cx,
+                                )
                             } else {
                                 div().size_full().child(ws.editor.clone())
                             })
                             // Floating Bottom AI Dock (shown on code/file tabs, not chat tabs)
                             .when(!is_chat_tab, |d| {
+                                let model_badge = app.settings.active_model_label();
                                 let dock_wrap = div()
                                     .absolute()
                                     .left(px(16.0))
                                     .right(px(16.0))
                                     .flex()
-                                    .justify_center()
-                                    .child(render_floating_ai_dock(
-                                        ws.show_welcome_dock,
-                                        &ws.dock_input,
-                                        AiDockActions {
-                                            on_dismiss_welcome: {
-                                                let e = app_entity.clone();
-                                                Rc::new(move |_, cx| {
-                                                    e.update(cx, |this, cx| {
-                                                        if let crate::app::AppScreen::Workspace(w) =
-                                                            &mut this.screen
-                                                        {
-                                                            w.show_welcome_dock = false;
-                                                        }
-                                                        cx.notify();
-                                                    });
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when_some(ws.pending_ai_diff.as_ref(), |col, diff| {
+                                        col.child(render_floating_diff_action_bar(diff, cx))
+                                    })
+                                    .when(ws.pending_ai_diff.is_none() && ws.ai_dock_busy, |col| {
+                                        col.child(
+                                            div()
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(radius_pill())
+                                                .bg(color(BG_APP))
+                                                .border_1()
+                                                .border_color(color(BORDER_DIVIDER))
+                                                .occlude()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
                                                 })
-                                            },
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(color(TEXT_SECONDARY))
+                                                        .child("Generating LaTeX changes..."),
+                                                ),
+                                        )
+                                    })
+                                    .when(ws.pending_ai_diff.is_none() && !ws.ai_dock_busy, |col| {
+                                        col.when_some(ws.ai_dock_status.as_ref(), |c, msg| {
+                                            c.child(render_floating_status_card(msg, cx))
+                                        })
+                                    })
+                                    .child(render_floating_ai_dock(
+                                        &ws.dock_input,
+                                        &model_badge,
+                                        app.ai_configured,
+                                        ws.ai_dock_busy,
+                                        AiDockActions {
                                             on_submit_prompt: {
                                                 let e = app_entity.clone();
                                                 Rc::new(move |w, cx| {
@@ -204,29 +260,27 @@ pub fn render_workspace(
                                                     });
                                                 })
                                             },
-                                            on_placeholder_attach: {
+                                            on_attach: {
                                                 let e = app_entity.clone();
                                                 Rc::new(move |_, cx| {
                                                     e.update(cx, |this, cx| {
                                                         this.show_toast(
-                                                            "AI file upload is a placeholder in local Prism",
+                                                            "Active .tex file & diagnostics are included automatically when enabled in Settings",
                                                             cx,
                                                         );
                                                     });
                                                 })
                                             },
-                                            on_placeholder_voice: {
+                                            on_open_ai_settings: {
                                                 let e = app_entity.clone();
-                                                Rc::new(move |_, cx| {
+                                                Rc::new(move |w, cx| {
                                                     e.update(cx, |this, cx| {
-                                                        this.show_toast(
-                                                            "Voice mode is a placeholder in local Prism",
-                                                            cx,
-                                                        );
+                                                        this.open_settings(SettingsTab::Models, w, cx);
                                                     });
                                                 })
                                             },
                                         },
+                                        cx,
                                     ));
                                 d.child(anim::slide_from_bottom_abs(
                                     "ws-ai-dock-anim",
@@ -311,6 +365,7 @@ pub fn render_workspace(
                         &ws.comment_draft_input,
                         true,
                         &ws.compile_result.diagnostics,
+                        app.smooth_scrolls.get("tools-body"),
                         ToolsPanelActions {
                             on_select_tab: {
                                 let e = app_entity.clone();
@@ -1011,67 +1066,69 @@ fn render_left_sidebar(
                         .justify_between()
                         .overflow_hidden()
                         .child(
-                            div()
-                                .id("file-tree-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .children(
-                                    ws.project
-                                        .files
-                                        .iter()
-                                        .filter(|f| {
-                                            file_q.is_empty()
-                                                || f.to_ascii_lowercase().contains(&file_q)
-                                        })
-                                        .enumerate()
-                                        .map(|(idx, fname)| {
-                                            let is_active =
-                                                active_file_name.as_deref() == Some(fname.as_str());
-                                            let fname_open = fname.clone();
-                                            div()
-                                                .id(("file-item", idx))
-                                                .h(px(34.0))
-                                                .px(px(12.0))
-                                                .rounded(px(10.0))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .cursor_pointer()
-                                                .when(is_active, |d| d.bg(color(BG_ACTIVE)))
-                                                .when(!is_active, |d| {
-                                                    d.hover(|s| s.bg(color(BG_HOVER)))
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.open_file_tab(
-                                                            &fname_open,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(if is_active {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(if is_active {
-                                                            color(TEXT_PRIMARY)
-                                                        } else {
-                                                            color(TEXT_SECONDARY)
-                                                        })
-                                                        .child(fname.clone()),
-                                                )
-                                        }),
-                                ),
+                            smooth_scroll_y(
+                                "file-tree-scroll",
+                                app.smooth_scrolls.get("file-tree-scroll"),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .children(
+                                        ws.project
+                                            .files
+                                            .iter()
+                                            .filter(|f| {
+                                                file_q.is_empty()
+                                                    || f.to_ascii_lowercase().contains(&file_q)
+                                            })
+                                            .enumerate()
+                                            .map(|(idx, fname)| {
+                                                let is_active =
+                                                    active_file_name.as_deref() == Some(fname.as_str());
+                                                let fname_open = fname.clone();
+                                                div()
+                                                    .id(("file-item", idx))
+                                                    .h(px(34.0))
+                                                    .px(px(12.0))
+                                                    .rounded(px(10.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .cursor_pointer()
+                                                    .when(is_active, |d| d.bg(color(BG_ACTIVE)))
+                                                    .when(!is_active, |d| {
+                                                        d.hover(|s| s.bg(color(BG_HOVER)))
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.open_file_tab(
+                                                                &fname_open,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(if is_active {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if is_active {
+                                                                color(TEXT_PRIMARY)
+                                                            } else {
+                                                                color(TEXT_SECONDARY)
+                                                            })
+                                                            .child(fname.clone()),
+                                                    )
+                                            }),
+                                    ),
+                            )
+                            .flex_1(),
                         )
                         // Outline section pinned above footer
                         .child(
@@ -1126,41 +1183,43 @@ fn render_left_sidebar(
                                         160,
                                         6.0,
                                         div().child(
-                                            div()
-                                                .id("outline-list")
-                                                .max_h(px(160.0))
-                                                .overflow_y_scroll()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .children(ws.outline.iter().enumerate().map(
-                                                    |(idx, entry)| {
-                                                        let line = entry.line;
-                                                        let indent =
-                                                            px(16.0 + (entry.level as f32 - 1.0) * 10.0);
-                                                        div()
-                                                            .id(("outline-entry", idx))
-                                                            .h(px(26.0))
-                                                            .pl(indent)
-                                                            .pr(px(8.0))
-                                                            .rounded(px(6.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(color(BG_HOVER)))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, window, cx| {
-                                                                    this.jump_editor_to_line(
-                                                                        line, window, cx,
-                                                                    );
-                                                                }),
-                                                            )
-                                                            .text_size(px(12.0))
-                                                            .text_color(color(TEXT_TERTIARY))
-                                                            .child(entry.title.clone())
-                                                    },
-                                                )),
+                                            smooth_scroll_y(
+                                                "outline-list",
+                                                app.smooth_scrolls.get("outline-list"),
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .children(ws.outline.iter().enumerate().map(
+                                                        |(idx, entry)| {
+                                                            let line = entry.line;
+                                                            let indent =
+                                                                px(16.0 + (entry.level as f32 - 1.0) * 10.0);
+                                                            div()
+                                                                .id(("outline-entry", idx))
+                                                                .h(px(26.0))
+                                                                .pl(indent)
+                                                                .pr(px(8.0))
+                                                                .rounded(px(6.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(color(BG_HOVER)))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(move |this, _, window, cx| {
+                                                                        this.jump_editor_to_line(
+                                                                            line, window, cx,
+                                                                        );
+                                                                    }),
+                                                                )
+                                                                .text_size(px(12.0))
+                                                                .text_color(color(TEXT_TERTIARY))
+                                                                .child(entry.title.clone())
+                                                        },
+                                                    )),
+                                            )
+                                            .max_h(px(160.0)),
                                         ),
                                     ))
                                 }),
@@ -1200,53 +1259,118 @@ fn render_left_sidebar(
                                 ),
                         )
                         .child(
-                            div()
-                                .id("chats-list-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .children(ws.project.meta.chats.iter().enumerate().map(
-                                    |(idx, thread)| {
-                                        let tid = thread.id.clone();
-                                        let is_active = matches!(
-                                            ws.open_tabs.get(ws.active_tab),
-                                            Some(OpenTab::Chat(id)) if id == &thread.id
-                                        );
-                                        div()
-                                            .id(("chat-thread-row", idx))
-                                            .h(px(34.0))
-                                            .px(px(10.0))
-                                            .rounded(px(10.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .cursor_pointer()
-                                            .when(is_active, |d| d.bg(color(BG_ACTIVE)))
-                                            .when(!is_active, |d| {
-                                                d.hover(|s| s.bg(color(BG_HOVER)))
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.open_existing_chat_tab(
-                                                        &tid, window, cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(icon("chat_agent", 14.0, color(TEXT_SECONDARY)))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child(thread.title.clone()),
-                                            )
-                                    },
-                                )),
+                            smooth_scroll_y(
+                                "chats-list-scroll",
+                                app.smooth_scrolls.get("chats-list-scroll"),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .children(ws.project.meta.chats.iter().enumerate().map(
+                                        |(idx, thread)| {
+                                            let tid = thread.id.clone();
+                                            let is_active = matches!(
+                                                ws.open_tabs.get(ws.active_tab),
+                                                Some(OpenTab::Chat(id)) if id == &thread.id
+                                            );
+                                            div()
+                                                .id(("chat-thread-row", idx))
+                                                .h(px(34.0))
+                                                .px(px(10.0))
+                                                .rounded(px(10.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
+                                                .when(is_active, |d| d.bg(color(BG_ACTIVE)))
+                                                .when(!is_active, |d| {
+                                                    d.hover(|s| s.bg(color(BG_HOVER)))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.open_existing_chat_tab(
+                                                            &tid, window, cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icon("chat_agent", 14.0, color(TEXT_SECONDARY)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child(thread.title.clone()),
+                                                )
+                                        },
+                                    )),
+                            )
+                            .flex_1(),
                         ),
                 })),
+        )
+        // Settings menu button in left sidebar
+        .child(
+            div()
+                .id("ws-sidebar-settings-btn")
+                .h(px(34.0))
+                .px(px(8.0))
+                .rounded(px(9.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(|s| s.bg(color(BG_HOVER)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_settings(SettingsTab::General, window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon("settings", 14.0, color(TEXT_SECONDARY)))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child("Settings"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded(radius_pill())
+                                .bg(color(if app.ai_configured {
+                                    ACCENT_SUCCESS
+                                } else {
+                                    ACCENT_WARNING
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child(if app.ai_configured {
+                                    app.settings.ai_provider.short_label()
+                                } else {
+                                    "Setup AI"
+                                }),
+                        ),
+                ),
         )
         // Bottom Footer Bar (TeX engine badge + Duplicate pill button)
         .child(
@@ -1785,4 +1909,414 @@ pub fn zoom_step(current: ZoomLevel, zoom_in: bool) -> ZoomLevel {
             .unwrap_or(50);
         ZoomLevel::Percent(prev)
     }
+}
+
+fn render_inline_diff_view(
+    diff: &PendingAiDiff,
+    scroller: SmoothScrollHandle,
+    cx: &mut Context<PrismApp>,
+) -> Div {
+    let added = diff.added_lines;
+    let removed = diff.removed_lines;
+    let summary = diff.summary.clone();
+    let file_name = diff.file_name.clone();
+    let mono_font = FONT_MONO;
+
+    div()
+        .size_full()
+        .bg(color(BG_CODE))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // Diff header bar
+        .child(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(10.0))
+                .bg(color(BG_PANEL))
+                .border_b_1()
+                .border_color(color(BORDER_DIVIDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child(format!("Proposed changes to {file_name}")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(radius_pill())
+                                        .bg(color_alpha(0x2ea0432e))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(0x56d364))
+                                        .child(format!("+{added}")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(radius_pill())
+                                        .bg(color_alpha(0xf851492e))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(0xff7b72))
+                                        .child(format!("-{removed}")),
+                                ),
+                        )
+                        .when(!summary.trim().is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child(summary),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("diff-header-reject-btn")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(color(N800))
+                                .border_1()
+                                .border_color(color(BORDER_DIVIDER))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(N700)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.reject_pending_ai_diff(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child("No, Discard"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("diff-header-accept-btn")
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(color(0x238636))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(0x2ea043)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.accept_pending_ai_diff(cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(0xffffff))
+                                        .child("Yes, Apply"),
+                                ),
+                        ),
+                ),
+        )
+        // Smooth-scrollable line diff body
+        .child(
+            smooth_scroll_y(
+                "ai-diff-scroll",
+                scroller,
+                div()
+                    .pt(px(8.0))
+                    .pb(px(184.0))
+                    .flex()
+                    .flex_col()
+                    .children(diff.diff_lines.iter().enumerate().map(|(idx, line)| {
+                        let (row_bg, gutter_accent, marker, marker_color, text_col) =
+                            match line.kind {
+                                DiffLineKind::Removed => (
+                                    color_alpha(0xff3d2f24),
+                                    color(0xff5c52),
+                                    "-",
+                                    color(0xff7b72),
+                                    color(0xffc9c4),
+                                ),
+                                DiffLineKind::Added => (
+                                    color_alpha(0x009f2028),
+                                    color(0x3fb950),
+                                    "+",
+                                    color(0x56d364),
+                                    color(0xb3f0be),
+                                ),
+                                DiffLineKind::Context => (
+                                    color(BG_CODE),
+                                    color(BG_CODE),
+                                    " ",
+                                    color(TEXT_TERTIARY),
+                                    color(TEXT_SECONDARY),
+                                ),
+                            };
+                        let old_num = line
+                            .old_line
+                            .map(|n| format!("{n:>4}"))
+                            .unwrap_or_else(|| "    ".to_string());
+                        let new_num = line
+                            .new_line
+                            .map(|n| format!("{n:>4}"))
+                            .unwrap_or_else(|| "    ".to_string());
+                        let display_text = if line.text.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.text.clone()
+                        };
+
+                        div()
+                            .id(("diff-line", idx))
+                            .w_full()
+                            .min_h(px(21.0))
+                            .px(px(12.0))
+                            .py(px(1.5))
+                            .bg(row_bg)
+                            .border_l_2()
+                            .border_color(gutter_accent)
+                            .font_family(mono_font)
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(74.0))
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child(old_num)
+                                    .child(new_num),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(marker_color)
+                                    .child(marker),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(text_col)
+                                    .child(display_text),
+                            )
+                    })),
+            )
+            .flex_1(),
+        )
+}
+
+fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismApp>) -> Div {
+    let summary = diff.summary.clone();
+    let file_name = diff.file_name.clone();
+    let added = diff.added_lines;
+    let removed = diff.removed_lines;
+
+    div()
+        .w_full()
+        .max_w(px(620.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(color(BG_APP))
+        .border_1()
+        .border_color(color(BORDER_DIVIDER))
+        .shadow(menu_shadow())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child(format!("Apply AI changes to {file_name}? (+{added} / -{removed})")),
+                )
+                .when(!summary.trim().is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child(summary),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("dock-diff-no-btn")
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(radius_pill())
+                        .bg(color(N800))
+                        .border_1()
+                        .border_color(color(BORDER_DIVIDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(N700)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.reject_pending_ai_diff(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child("No"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("dock-diff-yes-btn")
+                        .h(px(28.0))
+                        .px(px(14.0))
+                        .rounded(radius_pill())
+                        .bg(color(0x238636))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(0x2ea043)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.accept_pending_ai_diff(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(0xffffff))
+                                .child("Yes"),
+                        ),
+                ),
+        )
+}
+
+fn render_floating_status_card(msg: &str, cx: &mut Context<PrismApp>) -> Div {
+    div()
+        .w_full()
+        .max_w(px(620.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(14.0))
+        .bg(color(BG_APP))
+        .border_1()
+        .border_color(color(BORDER_DIVIDER))
+        .shadow(menu_shadow())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .line_height(px(17.0))
+                .text_color(color(TEXT_SECONDARY))
+                .child(msg.to_string()),
+        )
+        .child(
+            div()
+                .id("dock-status-dismiss")
+                .size(px(22.0))
+                .rounded(radius_pill())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(color(N800)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_ai_dock_status(cx);
+                    }),
+                )
+                .child(icon("close", 12.0, color(TEXT_TERTIARY))),
+        )
 }

@@ -1,3 +1,4 @@
+mod ai;
 mod anim;
 mod app;
 mod assets;
@@ -6,6 +7,8 @@ mod components;
 mod latex;
 mod models;
 mod pdf_raster;
+mod secure_store;
+mod smooth_scroll;
 mod storage;
 mod theme;
 mod views;

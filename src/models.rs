@@ -95,7 +95,7 @@ impl ZoomLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PageSize {
     #[default]
     Letter,
@@ -148,7 +148,7 @@ impl PageSize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PreviewLayout {
     #[default]
     Segmented,
@@ -284,6 +284,183 @@ pub struct ProjectData {
     pub summary: ProjectSummary,
     pub files: Vec<String>,
     pub meta: ProjectMeta,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum AiProvider {
+    #[default]
+    Gemini,
+    OpenAiCompatible,
+    Anthropic,
+    Ollama,
+}
+
+impl AiProvider {
+    pub fn all() -> [Self; 4] {
+        [
+            Self::Gemini,
+            Self::OpenAiCompatible,
+            Self::Anthropic,
+            Self::Ollama,
+        ]
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::Anthropic => "anthropic",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Google Gemini",
+            Self::OpenAiCompatible => "OpenAI Compatible",
+            Self::Anthropic => "Anthropic Claude",
+            Self::Ollama => "Local / Ollama",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini",
+            Self::OpenAiCompatible => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::Ollama => "Local",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenAiCompatible => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Ollama => "http://localhost:11434/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-2.5-flash",
+            Self::OpenAiCompatible => "gpt-4o",
+            Self::Anthropic => "claude-sonnet-4-20250514",
+            Self::Ollama => "llama3.2",
+        }
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        !matches!(self, Self::Ollama)
+    }
+
+    pub fn logo_icon(self) -> &'static str {
+        match self {
+            Self::Gemini => "provider_gemini",
+            Self::OpenAiCompatible => "provider_openai",
+            Self::Anthropic => "provider_anthropic",
+            Self::Ollama => "provider_ollama",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    // App defaults
+    pub default_tex_engine: TexEngine,
+    pub default_page_size: PageSize,
+    pub default_preview_layout: PreviewLayout,
+    pub default_word_wrap: bool,
+
+    // AI settings (API keys are NEVER stored in AppSettings / settings.json)
+    pub ai_provider: AiProvider,
+    #[serde(alias = "gemini_model")]
+    pub ai_model: String,
+    pub ai_base_url: String,
+    pub ai_temperature: f32,
+    pub ai_max_tokens: Option<u32>,
+    pub ai_include_document_context: bool,
+    pub ai_system_prompt: String,
+
+    // Project & export paths
+    pub default_export_dir: String,
+    pub pdf_download_dir: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_tex_engine: TexEngine::PdfLaTeX,
+            default_page_size: PageSize::Letter,
+            default_preview_layout: PreviewLayout::Segmented,
+            default_word_wrap: false,
+            ai_provider: AiProvider::Gemini,
+            ai_model: String::new(),
+            ai_base_url: String::new(),
+            ai_temperature: 0.4,
+            ai_max_tokens: None,
+            ai_include_document_context: true,
+            ai_system_prompt: String::new(),
+            default_export_dir: String::new(),
+            pdf_download_dir: String::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    fn default_user_output_dir() -> std::path::PathBuf {
+        dirs::download_dir()
+            .or_else(dirs::desktop_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    pub fn resolved_export_dir(&self) -> std::path::PathBuf {
+        let trimmed = self.default_export_dir.trim();
+        if trimmed.is_empty() {
+            Self::default_user_output_dir()
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    }
+
+    pub fn resolved_pdf_dir(&self) -> std::path::PathBuf {
+        let trimmed = self.pdf_download_dir.trim();
+        if trimmed.is_empty() {
+            Self::default_user_output_dir()
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    }
+
+    pub fn resolved_ai_base_url(&self) -> String {
+        let trimmed = self.ai_base_url.trim();
+        if trimmed.is_empty() {
+            self.ai_provider.default_base_url().to_string()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        }
+    }
+
+    pub fn resolved_ai_model(&self) -> String {
+        let trimmed = self.ai_model.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn active_model_label(&self) -> String {
+        let m = self.resolved_ai_model();
+        if m.is_empty() {
+            self.ai_provider.short_label().to_string()
+        } else {
+            format!("{} · {m}", self.ai_provider.short_label())
+        }
+    }
 }
 
 pub fn format_relative_time(dt: DateTime<Utc>) -> String {

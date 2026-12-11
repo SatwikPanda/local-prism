@@ -199,6 +199,21 @@ impl LatexCodeEditor {
         self.word_wrap
     }
 
+    pub fn with_word_wrap(mut self, enabled: bool) -> Self {
+        self.word_wrap = enabled;
+        self.visual_rows_dirty = true;
+        self
+    }
+
+    pub fn set_word_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.word_wrap != enabled {
+            self.word_wrap = enabled;
+            self.visual_rows_dirty = true;
+            self.shaped_code_cache.clear();
+            cx.notify();
+        }
+    }
+
     pub fn replace_byte_range(
         &mut self,
         range: Range<usize>,

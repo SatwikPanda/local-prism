@@ -3,10 +3,13 @@ use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea,
 use crate::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp};
 use crate::assets::icon;
+use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
+use crate::smooth_scroll::smooth_scroll_y;
 use crate::theme::{
-    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800,
-    N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
+    ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER,
+    BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
+    menu_shadow, radius_pill,
 };
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -130,14 +133,65 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .child("Your Projects"),
                         ),
                 )
-                // Subtle local workspace footer (no login required)
+                // Left sidebar footer: Settings menu + Local Workspace label
                 .child(
                     div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .text_size(px(12.0))
-                        .text_color(color(TEXT_TERTIARY))
-                        .child("Local Workspace"),
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("dash-settings-btn")
+                                .h(px(38.0))
+                                .px(px(12.0))
+                                .rounded(px(10.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(BG_HOVER)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_settings(SettingsTab::General, window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(icon("settings", 15.0, color(TEXT_SECONDARY)))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color(TEXT_PRIMARY))
+                                                .child("Settings"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(7.0))
+                                        .rounded(radius_pill())
+                                        .bg(color(if app.ai_configured {
+                                            ACCENT_SUCCESS
+                                        } else {
+                                            ACCENT_WARNING
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child("Local Workspace"),
+                        ),
                 );
             d.child(anim::expand_width_fade(
                 "dash-sidebar-anim",
@@ -519,180 +573,190 @@ fn render_projects_body(
             )
             // Rows
             .child(
-                div()
-                    .id("projects-list-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .py(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(projects.iter().enumerate().map(|(idx, proj)| {
-                        let pid_open = proj.id.clone();
-                        let pid_menu = proj.id.clone();
-                        div()
-                            .id(("project-row", idx))
-                            .h(px(58.0))
-                            .px(px(10.0))
-                            .rounded(px(12.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(BG_HOVER)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_project(&pid_open, window, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(14.0))
-                                    // Mini white thumbnail
-                                    .child(
-                                        div()
-                                            .w(px(28.0))
-                                            .h(px(36.0))
-                                            .rounded(px(4.0))
-                                            .bg(color(N50))
-                                            .border_1()
-                                            .border_color(color(N150))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon("prism_logo", 13.0, color(0xcacbcc))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child(proj.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(18.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(color(TEXT_TERTIARY))
-                                            .child(format_relative_time(proj.created_at)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("row-more", idx))
-                                            .size(px(28.0))
-                                            .rounded(radius_pill())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color(N700)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_menu(
-                                                        ActiveMenu::ProjectRow(pid_menu.clone()),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(icon("more_horizontal", 15.0, color(TEXT_SECONDARY))),
-                                    ),
-                            )
-                    })),
+                smooth_scroll_y(
+                    "projects-list-scroll",
+                    app.smooth_scrolls.get("projects-list-scroll"),
+                    div()
+                        .py(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(projects.iter().enumerate().map(|(idx, proj)| {
+                            let pid_open = proj.id.clone();
+                            let pid_menu = proj.id.clone();
+                            div()
+                                .id(("project-row", idx))
+                                .h(px(58.0))
+                                .px(px(10.0))
+                                .rounded(px(12.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(BG_HOVER)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_project(&pid_open, window, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(14.0))
+                                        // Mini white thumbnail
+                                        .child(
+                                            div()
+                                                .w(px(28.0))
+                                                .h(px(36.0))
+                                                .rounded(px(4.0))
+                                                .bg(color(N50))
+                                                .border_1()
+                                                .border_color(color(N150))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon("prism_logo", 13.0, color(0xcacbcc))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color(TEXT_PRIMARY))
+                                                .child(proj.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(18.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(color(TEXT_TERTIARY))
+                                                .child(format_relative_time(proj.created_at)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("row-more", idx))
+                                                .size(px(28.0))
+                                                .rounded(radius_pill())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(color(N700)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_menu(
+                                                            ActiveMenu::ProjectRow(
+                                                                pid_menu.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icon(
+                                                    "more_horizontal",
+                                                    15.0,
+                                                    color(TEXT_SECONDARY),
+                                                )),
+                                        ),
+                                )
+                        })),
+                )
+                .flex_1(),
             )
             .into_any_element(),
-        ViewMode::Grid => div()
-            .id("projects-grid-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .px(px(24.0))
-            .py(px(14.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(24.0))
-            .children(projects.iter().enumerate().map(|(idx, proj)| {
-                let pid_open = proj.id.clone();
-                let pid_menu = proj.id.clone();
-                div()
-                    .id(("project-card", idx))
-                    .w(px(128.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_project(&pid_open, window, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(92.0))
-                            .h(px(74.0))
-                            .rounded(px(12.0))
-                            .bg(color(N50))
-                            .border_1()
-                            .border_color(color(N150))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("prism_logo", 24.0, color(0xd4d5d8)))
-                            .child(
-                                div()
-                                    .id(("grid-more", idx))
-                                    .absolute()
-                                    .top(px(4.0))
-                                    .right(px(4.0))
-                                    .size(px(22.0))
-                                    .rounded(radius_pill())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(color(0xebebeb)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_menu(
-                                                ActiveMenu::ProjectRow(pid_menu.clone()),
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(icon("more_horizontal", 12.0, color(0x737373))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child(proj.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(color(TEXT_TERTIARY))
-                            .child(format_relative_time(proj.created_at)),
-                    )
-            }))
-            .into_any_element(),
+        ViewMode::Grid => smooth_scroll_y(
+            "projects-grid-scroll",
+            app.smooth_scrolls.get("projects-grid-scroll"),
+            div()
+                .px(px(24.0))
+                .py(px(14.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(24.0))
+                .children(projects.iter().enumerate().map(|(idx, proj)| {
+                    let pid_open = proj.id.clone();
+                    let pid_menu = proj.id.clone();
+                    div()
+                        .id(("project-card", idx))
+                        .w(px(128.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_project(&pid_open, window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(92.0))
+                                .h(px(74.0))
+                                .rounded(px(12.0))
+                                .bg(color(N50))
+                                .border_1()
+                                .border_color(color(N150))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("prism_logo", 24.0, color(0xd4d5d8)))
+                                .child(
+                                    div()
+                                        .id(("grid-more", idx))
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(4.0))
+                                        .size(px(22.0))
+                                        .rounded(radius_pill())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(color(0xebebeb)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_menu(
+                                                    ActiveMenu::ProjectRow(pid_menu.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon("more_horizontal", 12.0, color(0x737373))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(proj.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child(format_relative_time(proj.created_at)),
+                        )
+                })),
+        )
+        .flex_1()
+        .into_any_element(),
     }
 }
 

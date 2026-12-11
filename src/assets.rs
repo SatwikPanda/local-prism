@@ -1,7 +1,10 @@
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, px, svg};
+use gpui::{AssetSource, Hsla, Image, ImageFormat, SharedString, Styled, Svg, px, svg};
+
+use crate::models::AiProvider;
 
 macro_rules! include_icon {
     ($name:literal) => {
@@ -13,6 +16,15 @@ const DM_SANS_REGULAR_TTF: &[u8] =
     include_bytes!("../assets/fonts/DMSans-VariableFont_opsz,wght.ttf");
 const DM_SANS_ITALIC_TTF: &[u8] =
     include_bytes!("../assets/fonts/DMSans-Italic-VariableFont_opsz,wght.ttf");
+
+const PROVIDER_GEMINI_COLOR_PNG: &[u8] =
+    include_bytes!("../assets/icons/provider_gemini_color.png");
+const PROVIDER_OPENAI_COLOR_PNG: &[u8] =
+    include_bytes!("../assets/icons/provider_openai_color.png");
+const PROVIDER_ANTHROPIC_COLOR_PNG: &[u8] =
+    include_bytes!("../assets/icons/provider_anthropic_color.png");
+const PROVIDER_OLLAMA_COLOR_PNG: &[u8] =
+    include_bytes!("../assets/icons/provider_ollama_color.png");
 
 pub struct PrismAssets;
 
@@ -69,6 +81,14 @@ impl PrismAssets {
             "icons/fullscreen_enter.svg" => Some(include_icon!("fullscreen_enter")),
             "icons/fullscreen_exit.svg" => Some(include_icon!("fullscreen_exit")),
             "icons/page_layout.svg" => Some(include_icon!("page_layout")),
+            "icons/settings.svg" => Some(include_icon!("settings")),
+            "icons/lock.svg" => Some(include_icon!("lock")),
+            "icons/eye.svg" => Some(include_icon!("eye")),
+            "icons/eye_off.svg" => Some(include_icon!("eye_off")),
+            "icons/provider_gemini.svg" => Some(include_icon!("provider_gemini")),
+            "icons/provider_openai.svg" => Some(include_icon!("provider_openai")),
+            "icons/provider_anthropic.svg" => Some(include_icon!("provider_anthropic")),
+            "icons/provider_ollama.svg" => Some(include_icon!("provider_ollama")),
             "fonts/DMSans-VariableFont_opsz,wght.ttf" => Some(DM_SANS_REGULAR_TTF),
             "fonts/DMSans-Italic-VariableFont_opsz,wght.ttf" => Some(DM_SANS_ITALIC_TTF),
             _ => None,
@@ -127,6 +147,14 @@ impl AssetSource for PrismAssets {
                 "fullscreen_enter.svg".into(),
                 "fullscreen_exit.svg".into(),
                 "page_layout.svg".into(),
+                "settings.svg".into(),
+                "lock.svg".into(),
+                "eye.svg".into(),
+                "eye_off.svg".into(),
+                "provider_gemini.svg".into(),
+                "provider_openai.svg".into(),
+                "provider_anthropic.svg".into(),
+                "provider_ollama.svg".into(),
             ])
         } else if path == "fonts" || path == "fonts/" {
             Ok(vec![
@@ -146,6 +174,49 @@ pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(color)
+}
+
+/// Returns the cached full-color 256x256 square PNG icon for an AI provider.
+pub fn provider_color_image(provider: AiProvider) -> Arc<Image> {
+    static GEMINI: OnceLock<Arc<Image>> = OnceLock::new();
+    static OPENAI: OnceLock<Arc<Image>> = OnceLock::new();
+    static ANTHROPIC: OnceLock<Arc<Image>> = OnceLock::new();
+    static OLLAMA: OnceLock<Arc<Image>> = OnceLock::new();
+
+    match provider {
+        AiProvider::Gemini => GEMINI
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    PROVIDER_GEMINI_COLOR_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        AiProvider::OpenAiCompatible => OPENAI
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    PROVIDER_OPENAI_COLOR_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        AiProvider::Anthropic => ANTHROPIC
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    PROVIDER_ANTHROPIC_COLOR_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        AiProvider::Ollama => OLLAMA
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    PROVIDER_OLLAMA_COLOR_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +243,18 @@ mod tests {
             .expect("italic DM Sans font asset should load");
         assert_eq!(regular.as_ref(), DM_SANS_REGULAR_TTF);
         assert_eq!(italic.as_ref(), DM_SANS_ITALIC_TTF);
+    }
+
+    #[test]
+    fn embedded_provider_color_pngs_are_valid() {
+        for bytes in [
+            PROVIDER_GEMINI_COLOR_PNG,
+            PROVIDER_OPENAI_COLOR_PNG,
+            PROVIDER_ANTHROPIC_COLOR_PNG,
+            PROVIDER_OLLAMA_COLOR_PNG,
+        ] {
+            assert!(bytes.len() > 100);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
     }
 }
