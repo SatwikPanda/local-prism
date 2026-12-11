@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,13 +9,13 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, KeyBinding, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, Subscription, Task, Window, actions, div,
-    prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, Subscription, Task, Window,
+    actions, div, prelude::*, px,
 };
 use uuid::Uuid;
 
 use crate::anim;
-use crate::blur::{PreviewBlurCache, ProgressiveBlurConfig};
+use crate::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::pdf_raster::{
     PREWARM_ZOOM_PERCENTS, PreviewRenderCache, PreviewZoomKey, RenderedDocumentSnapshot,
     quantize_paper_width, render_document_snapshot, render_document_snapshot_incremental,
@@ -31,6 +32,7 @@ use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::titlebar::render_floating_window_controls;
 use crate::latex::compiler::{CompileResult, compile_project};
 use crate::latex::parser::{DocBlock, compute_stats, parse_outline};
+use crate::latex::source_sync::{build_safe_latex_replacement, find_editable_latex_range};
 use crate::models::{
     ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem, DiagnosticItem, DocumentStats,
     OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData, ProjectSummary, SidebarTab,
@@ -131,6 +133,24 @@ pub enum AppScreen {
     Workspace(Box<WorkspaceState>),
 }
 
+#[derive(Debug, Clone)]
+pub struct PdfSelectionDrag {
+    pub page_idx: usize,
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewInlineEdit {
+    pub page_idx: usize,
+    pub anchor_rect_logical: [f32; 4],
+    pub selection_rects_logical: Vec<[f32; 4]>,
+    pub latex_file: String,
+    pub latex_range: Range<usize>,
+    pub original_latex: String,
+    pub has_pushed_undo: bool,
+}
+
 pub struct WorkspaceState {
     pub project: ProjectData,
     pub sidebar_open: bool,
@@ -178,6 +198,12 @@ pub struct WorkspaceState {
     pub preview_blur_cache: Rc<RefCell<PreviewBlurCache>>,
     pub preview_render_cache: PreviewRenderCache,
     pub preview_render_inflight: Option<PreviewZoomKey>,
+    pub pdf_page_placements: Rc<RefCell<Vec<PagePlacement>>>,
+    pub pdf_selection_drag: Option<PdfSelectionDrag>,
+    pub pdf_selection_rects: Option<(usize, Vec<[f32; 4]>)>,
+    pub active_preview_edit: Option<PreviewInlineEdit>,
+    pub preview_edit_input: Entity<TextInput>,
+    pub applying_preview_edit: bool,
     pub pdf_scroll_x: f32,
     pub pdf_scroll_y: f32,
     pub pdf_viewport_size: Rc<Cell<[f32; 2]>>,
@@ -701,6 +727,7 @@ impl PrismApp {
             TextInput::new(cx, "Add a comment on current line (Enter)...").with_font_size(12.5)
         });
         let pdf_search_input = cx.new(|cx| TextInput::new(cx, "Find in PDF...").with_font_size(12.5));
+        let preview_edit_input = cx.new(|cx| TextInput::new(cx, "Edit text...").with_font_size(13.0));
 
         let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| {
             if matches!(ev, CodeEditorEvent::Changed) {
@@ -769,6 +796,11 @@ impl PrismApp {
                 }
             }
         });
+        let sub_pe = cx.subscribe(&preview_edit_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Change => this.on_preview_edit_changed(cx),
+            TextInputEvent::Submit(_) => this.commit_preview_edit(cx),
+            TextInputEvent::Cancel => this.cancel_preview_edit(cx),
+        });
 
         let initial_pages = paginate_blocks(
             &compile_result.doc.blocks,
@@ -832,6 +864,12 @@ impl PrismApp {
             preview_blur_cache: Rc::new(RefCell::new(PreviewBlurCache::new())),
             preview_render_cache: PreviewRenderCache::new(),
             preview_render_inflight: None,
+            pdf_page_placements: Rc::new(RefCell::new(Vec::new())),
+            pdf_selection_drag: None,
+            pdf_selection_rects: None,
+            active_preview_edit: None,
+            preview_edit_input,
+            applying_preview_edit: false,
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
             pdf_viewport_size: Rc::new(Cell::new([0.0, 0.0])),
@@ -849,7 +887,7 @@ impl PrismApp {
             _preview_render_task: None,
             _preview_idle_task: None,
             _subscriptions: vec![
-                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ps,
+                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ps, sub_pe,
             ],
         };
 
@@ -885,6 +923,12 @@ impl PrismApp {
             w.file_buffers.insert(active_file.clone(), new_text.clone());
             w.edit_revision = w.edit_revision.wrapping_add(1);
             w.dirty_file = Some(active_file.clone());
+            if w.applying_preview_edit {
+                w.applying_preview_edit = false;
+            } else {
+                w.active_preview_edit = None;
+                w.pdf_selection_rects = None;
+            }
 
             let is_tex = active_file == w.project.summary.active_main_file
                 || active_file.ends_with(".tex");
@@ -1282,6 +1326,7 @@ impl PrismApp {
     }
 
     pub fn open_file_tab(&mut self, file_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_preview_edit(cx);
         self.save_active_buffer(cx);
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
@@ -1318,6 +1363,7 @@ impl PrismApp {
     }
 
     pub fn activate_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_preview_edit(cx);
         self.save_active_buffer(cx);
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
@@ -1758,6 +1804,12 @@ impl PrismApp {
         self.open_menu = None;
         self.modal = None;
         self.toast = None;
+        if let AppScreen::Workspace(w) = &self.screen
+            && w.active_preview_edit.is_some()
+        {
+            self.cancel_preview_edit(cx);
+            return;
+        }
         if let AppScreen::Workspace(w) = &mut self.screen {
             if w.pdf_search_open {
                 w.pdf_search_open = false;
@@ -1823,6 +1875,26 @@ impl PrismApp {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
+        if let Some(drag) = w.pdf_selection_drag.clone() {
+            let win_w = f32::from(window.bounds().size.width);
+            if let Some(hit) =
+                Self::hit_test_preview_page_pos(w, drag.page_idx, event.position, win_w, cx)
+            {
+                let (desired_key, _) = w.compute_preview_zoom_key(win_w, cx);
+                let rects = w
+                    .preview_render_cache
+                    .find_best_for_display(&desired_key)
+                    .and_then(|snap| snap.pages.get(drag.page_idx).cloned())
+                    .and_then(|page| page.extract_selection(drag.anchor, hit))
+                    .map(|sel| sel.rects_logical);
+                if let Some(d) = w.pdf_selection_drag.as_mut() {
+                    d.focus = hit;
+                }
+                w.pdf_selection_rects = rects.map(|r| (drag.page_idx, r));
+                cx.notify();
+            }
+            return;
+        }
         let Some(splitter) = w.dragging_splitter else {
             return;
         };
@@ -1858,10 +1930,481 @@ impl PrismApp {
         cx.notify();
     }
 
-    fn on_root_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        if let AppScreen::Workspace(w) = &mut self.screen {
+    fn on_root_mouse_up(
+        &mut self,
+        _: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finished_drag = if let AppScreen::Workspace(w) = &mut self.screen {
             w.dragging_splitter = None;
+            w.pdf_selection_drag.take()
+        } else {
+            None
+        };
+        if let Some(drag) = finished_drag
+            && drag.anchor != drag.focus
+        {
+            self.open_preview_inline_edit(drag.page_idx, drag.anchor, drag.focus, window, cx);
         }
+    }
+
+    pub fn refresh_pdf_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_preview_edit(cx);
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.pdf_selection_drag = None;
+            w.pdf_selection_rects = None;
+        }
+        self.save_active_buffer(cx);
+
+        let window_width = f32::from(window.bounds().size.width).max(900.0);
+        let (pid, main_file) = match &self.screen {
+            AppScreen::Workspace(w) => (
+                w.project.summary.id.clone(),
+                w.project.summary.active_main_file.clone(),
+            ),
+            AppScreen::Dashboard => return,
+        };
+        let reloaded_files = self
+            .storage
+            .load_project(&pid)
+            .ok()
+            .map(|p| p.files);
+        let disk_main = self.storage.load_file_text(&pid, &main_file).ok();
+        let project_dir = self.storage.project_dir(&pid);
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if let Some(files) = reloaded_files {
+                w.project.files = files;
+            }
+            let source = disk_main
+                .or_else(|| w.file_buffers.get(&main_file).cloned())
+                .unwrap_or_default();
+            w.file_buffers.insert(main_file.clone(), source.clone());
+            w.outline = parse_outline(&source);
+            w.stats = compute_stats(&source);
+            w.compile_result = compile_project(
+                &project_dir,
+                &main_file,
+                &source,
+                &w.project.files,
+                w.project.summary.tex_engine,
+                true,
+            );
+            w.compile_revision = w.compile_revision.wrapping_add(1);
+            w.preview_render_cache.clear();
+            w.preview_render_cache.drain_dropped_images(window, cx);
+            w.preview_blur_cache.replace(PreviewBlurCache::new());
+            w._compile_task = None;
+            w._preview_idle_task = None;
+            w._preview_render_task = None;
+            w.preview_render_inflight = None;
+            w.live_compile_inflight = false;
+            w.live_compile_pending = false;
+            w.last_window_width = window_width;
+            w.ensure_preview_caches(cx);
+
+            let (desired_key, _) = w.compute_preview_zoom_key(window_width, cx);
+            let pages_for_render: Vec<Vec<DocBlock>> = match w.preview_layout {
+                PreviewLayout::Continuous => vec![w.compile_result.doc.blocks.clone()],
+                PreviewLayout::Segmented => {
+                    if w.cached_pages.is_empty() {
+                        vec![Vec::new()]
+                    } else {
+                        w.cached_pages.clone()
+                    }
+                }
+            };
+            let fresh_snapshot = Arc::new(render_document_snapshot(
+                &project_dir,
+                &w.compile_result,
+                &pages_for_render,
+                desired_key,
+                &w.preview_blur_config,
+            ));
+            w.preview_render_cache.insert(fresh_snapshot);
+        }
+
+        self.show_toast("Preview refreshed", cx);
+        cx.notify();
+    }
+
+    fn hit_test_preview_page_pos(
+        ws: &WorkspaceState,
+        page_idx: usize,
+        pos: gpui::Point<gpui::Pixels>,
+        window_width: f32,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
+        let placements = ws.pdf_page_placements.borrow();
+        let placement = placements.iter().find(|p| p.page_index == page_idx)?;
+        if placement.bounds[2] <= 0.0 {
+            return None;
+        }
+        let (desired_key, _) = ws.compute_preview_zoom_key(window_width, cx);
+        let snapshot = ws.preview_render_cache.find_best_for_display(&desired_key)?;
+        let page_asset = snapshot.pages.get(page_idx)?;
+        if page_asset.logical_w <= 0.0 {
+            return None;
+        }
+        let ratio = placement.bounds[2] / page_asset.logical_w;
+        let logical_x = (f32::from(pos.x) - placement.bounds[0]) / ratio;
+        let logical_y = (f32::from(pos.y) - placement.bounds[1]) / ratio;
+        page_asset.hit_test_char(logical_x, logical_y)
+    }
+
+    pub fn on_preview_page_mouse_down(
+        &mut self,
+        page_idx: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.commit_preview_edit(cx);
+
+        let win_w = f32::from(window.bounds().size.width);
+        enum DownAction {
+            OpenRange((usize, usize), (usize, usize)),
+            StartDrag((usize, usize)),
+        }
+
+        let action = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            w.pdf_selection_drag = None;
+            w.pdf_selection_rects = None;
+            let Some(hit) = Self::hit_test_preview_page_pos(w, page_idx, event.position, win_w, cx)
+            else {
+                cx.notify();
+                return;
+            };
+
+            let (desired_key, _) = w.compute_preview_zoom_key(win_w, cx);
+            let page_opt = w
+                .preview_render_cache
+                .find_best_for_display(&desired_key)
+                .and_then(|snap| snap.pages.get(page_idx).cloned());
+
+            if event.click_count >= 3 {
+                let line_len = page_opt
+                    .as_ref()
+                    .and_then(|p| p.text_lines.get(hit.0))
+                    .map(|l| l.char_bytes.len().saturating_sub(1))
+                    .unwrap_or(0);
+                if line_len > 0 {
+                    Some(DownAction::OpenRange((hit.0, 0), (hit.0, line_len)))
+                } else {
+                    None
+                }
+            } else if event.click_count == 2 {
+                if let Some((ws_c, we_c)) = page_opt
+                    .as_ref()
+                    .and_then(|p| p.word_range_at(hit.0, hit.1))
+                    && ws_c < we_c
+                {
+                    Some(DownAction::OpenRange((hit.0, ws_c), (hit.0, we_c)))
+                } else {
+                    None
+                }
+            } else {
+                Some(DownAction::StartDrag(hit))
+            }
+        };
+
+        match action {
+            Some(DownAction::OpenRange(a, b)) => {
+                self.open_preview_inline_edit(page_idx, a, b, window, cx);
+            }
+            Some(DownAction::StartDrag(hit)) => {
+                if let AppScreen::Workspace(w) = &mut self.screen {
+                    w.pdf_selection_drag = Some(PdfSelectionDrag {
+                        page_idx,
+                        anchor: hit,
+                        focus: hit,
+                    });
+                }
+                cx.notify();
+            }
+            None => cx.notify(),
+        }
+    }
+
+    fn open_preview_inline_edit(
+        &mut self,
+        page_idx: usize,
+        a: (usize, usize),
+        b: (usize, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let win_w = f32::from(window.bounds().size.width);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let (desired_key, _) = w.compute_preview_zoom_key(win_w, cx);
+        let Some(snapshot) = w.preview_render_cache.find_best_for_display(&desired_key) else {
+            w.pdf_selection_rects = None;
+            cx.notify();
+            return;
+        };
+        let Some(page_asset) = snapshot.pages.get(page_idx) else {
+            w.pdf_selection_rects = None;
+            cx.notify();
+            return;
+        };
+        let Some(sel) = page_asset.extract_selection(a, b) else {
+            w.pdf_selection_rects = None;
+            cx.notify();
+            return;
+        };
+
+        let start = if a <= b { a } else { b };
+        let sel_lower: String = sel
+            .selected_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let mut prefix_text = String::new();
+        for p in 0..page_idx {
+            for line in snapshot.pages[p].text_lines.iter() {
+                if !prefix_text.is_empty() && !line.text.is_empty() {
+                    prefix_text.push(' ');
+                }
+                prefix_text.push_str(&line.text);
+            }
+        }
+        for (li, line) in page_asset.text_lines.iter().enumerate() {
+            if li < start.0 {
+                if !prefix_text.is_empty() && !line.text.is_empty() {
+                    prefix_text.push(' ');
+                }
+                prefix_text.push_str(&line.text);
+            } else if li == start.0 {
+                let n = line.char_bytes.len().saturating_sub(1);
+                let c0 = start.1.min(n);
+                if c0 > 0 {
+                    if !prefix_text.is_empty() {
+                        prefix_text.push(' ');
+                    }
+                    prefix_text.push_str(&line.text[..line.char_bytes[c0]]);
+                }
+                break;
+            }
+        }
+        let prefix_lower: String = prefix_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let occurrence_hint = if sel_lower.is_empty() {
+            0
+        } else {
+            prefix_lower.matches(&sel_lower).count()
+        };
+
+        let latex_file = match w.open_tabs.get(w.active_tab) {
+            Some(OpenTab::File(f))
+                if *f == w.project.summary.active_main_file || f.ends_with(".tex") =>
+            {
+                f.clone()
+            }
+            _ => w.project.summary.active_main_file.clone(),
+        };
+        let source = w.file_buffers.get(&latex_file).cloned().unwrap_or_default();
+
+        if let Some(target) = find_editable_latex_range(
+            &source,
+            &sel.selected_text,
+            &sel.context_before,
+            &sel.context_after,
+            occurrence_hint,
+        ) {
+            w.active_preview_edit = Some(PreviewInlineEdit {
+                page_idx,
+                anchor_rect_logical: sel.anchor_rect_logical,
+                selection_rects_logical: sel.rects_logical.clone(),
+                latex_file,
+                latex_range: target.range,
+                original_latex: target.original_latex,
+                has_pushed_undo: false,
+            });
+            w.pdf_selection_rects = Some((page_idx, sel.rects_logical));
+            w.preview_edit_input.update(cx, |ti, cx| {
+                ti.set_text(target.editable_plain, cx);
+                ti.select_all_text(cx);
+            });
+            let focus_handle = w.preview_edit_input.focus_handle(cx);
+            window.focus(&focus_handle);
+            cx.notify();
+        } else {
+            w.pdf_selection_rects = None;
+            self.show_toast("Selected text is generated and cannot be edited directly", cx);
+        }
+    }
+
+    pub fn on_preview_edit_changed(&mut self, cx: &mut Context<Self>) {
+        let (new_val, latex_file, old_range, original_latex, push_done, is_open_tab) = {
+            let AppScreen::Workspace(w) = &self.screen else {
+                return;
+            };
+            let Some(edit) = &w.active_preview_edit else {
+                return;
+            };
+            let new_val = w.preview_edit_input.read(cx).text().to_string();
+            let is_open_tab = matches!(
+                w.open_tabs.get(w.active_tab),
+                Some(OpenTab::File(f)) if f == &edit.latex_file
+            );
+            (
+                new_val,
+                edit.latex_file.clone(),
+                edit.latex_range.clone(),
+                edit.original_latex.clone(),
+                edit.has_pushed_undo,
+                is_open_tab,
+            )
+        };
+
+        let replacement = build_safe_latex_replacement(&original_latex, &new_val);
+        let new_end = old_range.start + replacement.len();
+        let mut dispatch_inactive = false;
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if is_open_tab {
+                let already_equal = w
+                    .editor
+                    .read(cx)
+                    .text()
+                    .get(old_range.clone())
+                    .is_some_and(|s| s == replacement);
+                if already_equal {
+                    return;
+                }
+                w.applying_preview_edit = true;
+                w.editor.update(cx, |ed, cx| {
+                    ed.replace_byte_range(old_range.clone(), &replacement, !push_done, cx);
+                });
+            } else if let Some(buf) = w.file_buffers.get_mut(&latex_file)
+                && old_range.start <= old_range.end
+                && old_range.end <= buf.len()
+                && buf.is_char_boundary(old_range.start)
+                && buf.is_char_boundary(old_range.end)
+            {
+                if &buf[old_range.clone()] == replacement {
+                    return;
+                }
+                buf.replace_range(old_range.clone(), &replacement);
+                let updated = buf.clone();
+                let _ = self
+                    .storage
+                    .save_file_content_only(&w.project.summary.id, &latex_file, &updated);
+                w.edit_revision = w.edit_revision.wrapping_add(1);
+                w._preview_idle_task = None;
+                w._preview_render_task = None;
+                w.preview_render_inflight = None;
+                if !w.live_compile_inflight {
+                    w.live_compile_inflight = true;
+                    w.live_compile_pending = false;
+                    dispatch_inactive = true;
+                } else {
+                    w.live_compile_pending = true;
+                }
+            }
+
+            if let Some(edit) = w.active_preview_edit.as_mut() {
+                edit.latex_range = old_range.start..new_end;
+                edit.has_pushed_undo = true;
+            }
+        }
+
+        if dispatch_inactive {
+            self.dispatch_live_compile_and_render(cx);
+        }
+    }
+
+    pub fn commit_preview_edit(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen
+            && (w.active_preview_edit.is_some() || w.pdf_selection_rects.is_some())
+        {
+            w.active_preview_edit = None;
+            w.pdf_selection_rects = None;
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_preview_edit(&mut self, cx: &mut Context<Self>) {
+        let taken = if let AppScreen::Workspace(w) = &mut self.screen {
+            w.pdf_selection_rects = None;
+            w.active_preview_edit.take()
+        } else {
+            None
+        };
+        let Some(edit) = taken else {
+            cx.notify();
+            return;
+        };
+
+        let mut dispatch_inactive = false;
+        if edit.has_pushed_undo
+            && let AppScreen::Workspace(w) = &mut self.screen
+        {
+            let is_open_tab = matches!(
+                w.open_tabs.get(w.active_tab),
+                Some(OpenTab::File(f)) if f == &edit.latex_file
+            );
+            if is_open_tab {
+                let already_equal = w
+                    .editor
+                    .read(cx)
+                    .text()
+                    .get(edit.latex_range.clone())
+                    .is_some_and(|s| s == edit.original_latex);
+                if !already_equal {
+                    w.applying_preview_edit = true;
+                    w.editor.update(cx, |ed, cx| {
+                        ed.replace_byte_range(
+                            edit.latex_range.clone(),
+                            &edit.original_latex,
+                            false,
+                            cx,
+                        );
+                    });
+                }
+            } else if let Some(buf) = w.file_buffers.get_mut(&edit.latex_file)
+                && edit.latex_range.start <= edit.latex_range.end
+                && edit.latex_range.end <= buf.len()
+                && buf.is_char_boundary(edit.latex_range.start)
+                && buf.is_char_boundary(edit.latex_range.end)
+                && &buf[edit.latex_range.clone()] != edit.original_latex
+            {
+                buf.replace_range(edit.latex_range.clone(), &edit.original_latex);
+                let updated = buf.clone();
+                let _ = self.storage.save_file_content_only(
+                    &w.project.summary.id,
+                    &edit.latex_file,
+                    &updated,
+                );
+                w.edit_revision = w.edit_revision.wrapping_add(1);
+                w._preview_idle_task = None;
+                w._preview_render_task = None;
+                w.preview_render_inflight = None;
+                if !w.live_compile_inflight {
+                    w.live_compile_inflight = true;
+                    w.live_compile_pending = false;
+                    dispatch_inactive = true;
+                } else {
+                    w.live_compile_pending = true;
+                }
+            }
+        }
+
+        if dispatch_inactive {
+            self.dispatch_live_compile_and_render(cx);
+        }
+        cx.notify();
     }
 
     pub fn on_preview_scroll_wheel(
@@ -2242,6 +2785,7 @@ impl Render for PrismApp {
                         this.open_menu = None;
                         cx.notify();
                     }
+                    this.commit_preview_edit(cx);
                 }),
             )
             .child(anim::fade_in(

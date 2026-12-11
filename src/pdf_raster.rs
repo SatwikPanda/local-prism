@@ -43,6 +43,28 @@ pub struct PreviewZoomKey {
 }
 
 #[derive(Debug, Clone)]
+pub struct RenderedTextLine {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[allow(dead_code)]
+    pub font_size: f32,
+    pub text: String,
+    pub char_x: Vec<f32>,      // len == char_count + 1, offsets relative to page left (starting at x)
+    pub char_bytes: Vec<usize>, // len == char_count + 1, UTF-8 byte offsets in `text`
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedSelection {
+    pub selected_text: String,
+    pub context_before: String,
+    pub context_after: String,
+    pub rects_logical: Vec<[f32; 4]>,
+    pub anchor_rect_logical: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
 pub struct RenderedPageAsset {
     pub content_hash: u64,
     pub search_seen_delta: usize,
@@ -51,6 +73,218 @@ pub struct RenderedPageAsset {
     pub sharp_image: Arc<RenderImage>,
     pub base_bitmap: Arc<PageBaseBitmap>,
     pub blur_pyramid: Option<Arc<GaussianPyramid>>,
+    pub text_lines: Arc<Vec<RenderedTextLine>>,
+}
+
+impl RenderedPageAsset {
+    pub fn hit_test_char(&self, logical_x: f32, logical_y: f32) -> Option<(usize, usize)> {
+        if self.text_lines.is_empty() {
+            return None;
+        }
+        let mut best_line: Option<(usize, f32, f32)> = None;
+        for (idx, line) in self.text_lines.iter().enumerate() {
+            if line.char_x.is_empty() {
+                continue;
+            }
+            let dist_y = if logical_y < line.y {
+                line.y - logical_y
+            } else if logical_y > line.y + line.h {
+                logical_y - (line.y + line.h)
+            } else {
+                0.0
+            };
+            if dist_y > 24.0 {
+                continue;
+            }
+            let dist_x = if logical_x < line.x {
+                line.x - logical_x
+            } else if logical_x > line.x + line.w {
+                logical_x - (line.x + line.w)
+            } else {
+                0.0
+            };
+            let replace = match best_line {
+                None => true,
+                Some((_, best_dy, best_dx)) => {
+                    dist_y + 1.0 < best_dy
+                        || ((dist_y - best_dy).abs() <= 1.0 && dist_x < best_dx)
+                }
+            };
+            if replace {
+                best_line = Some((idx, dist_y, dist_x));
+            }
+        }
+        let (line_idx, _, _) = best_line?;
+        let line = &self.text_lines[line_idx];
+        let mut best_c = 0usize;
+        let mut best_dist = f32::MAX;
+        for (c_idx, &cx) in line.char_x.iter().enumerate() {
+            let d = (cx - logical_x).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_c = c_idx;
+            }
+        }
+        Some((line_idx, best_c))
+    }
+
+    pub fn word_range_at(&self, line_idx: usize, char_idx: usize) -> Option<(usize, usize)> {
+        let line = self.text_lines.get(line_idx)?;
+        let n = line.char_bytes.len().saturating_sub(1);
+        if n == 0 {
+            return None;
+        }
+        let char_at = |idx: usize| -> char {
+            line.text[line.char_bytes[idx]..line.char_bytes[idx + 1]]
+                .chars()
+                .next()
+                .unwrap_or(' ')
+        };
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+        let probe = if char_idx < n && is_word(char_at(char_idx)) {
+            char_idx
+        } else if char_idx > 0 && is_word(char_at(char_idx - 1)) {
+            char_idx - 1
+        } else if char_idx < n {
+            return Some((char_idx, char_idx + 1));
+        } else {
+            return Some((n - 1, n));
+        };
+
+        let mut start = probe;
+        while start > 0 && is_word(char_at(start - 1)) {
+            start -= 1;
+        }
+        let mut end = probe + 1;
+        while end < n && is_word(char_at(end)) {
+            end += 1;
+        }
+        Some((start, end))
+    }
+
+    pub fn extract_selection(
+        &self,
+        a: (usize, usize),
+        b: (usize, usize),
+    ) -> Option<ExtractedSelection> {
+        if self.text_lines.is_empty() {
+            return None;
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if start == end || start.0 >= self.text_lines.len() {
+            return None;
+        }
+        let end_line = end.0.min(self.text_lines.len() - 1);
+
+        let mut selected_text = String::new();
+        let mut rects_logical: Vec<[f32; 4]> = Vec::new();
+        for li in start.0..=end_line {
+            let line = &self.text_lines[li];
+            let n = line.char_bytes.len().saturating_sub(1);
+            if n == 0 {
+                continue;
+            }
+            let c0 = if li == start.0 { start.1.min(n) } else { 0 };
+            let c1 = if li == end.0 { end.1.min(n) } else { n };
+            if c0 >= c1 {
+                continue;
+            }
+            let slice = &line.text[line.char_bytes[c0]..line.char_bytes[c1]];
+            if !slice.is_empty() {
+                if !selected_text.is_empty()
+                    && !selected_text.ends_with(' ')
+                    && !slice.starts_with(' ')
+                {
+                    selected_text.push(' ');
+                }
+                selected_text.push_str(slice);
+            }
+            let x0 = line.char_x[c0];
+            let x1 = line.char_x[c1];
+            rects_logical.push([x0, line.y, (x1 - x0).max(2.0), line.h]);
+        }
+
+        if selected_text.trim().is_empty() || rects_logical.is_empty() {
+            return None;
+        }
+
+        // Gather up to ~48 chars of context before selection start
+        let mut before_parts: Vec<&str> = Vec::new();
+        let mut before_chars = 0usize;
+        let first_line = &self.text_lines[start.0];
+        let first_n = first_line.char_bytes.len().saturating_sub(1);
+        let first_c0 = start.1.min(first_n);
+        if first_c0 > 0 {
+            let prefix = &first_line.text[..first_line.char_bytes[first_c0]];
+            before_chars += prefix.chars().count();
+            before_parts.push(prefix);
+        }
+        let mut li = start.0;
+        while li > 0 && before_chars < 48 {
+            li -= 1;
+            let prev = &self.text_lines[li].text;
+            if !prev.is_empty() {
+                before_chars += prev.chars().count() + 1;
+                before_parts.push(prev);
+            }
+        }
+        before_parts.reverse();
+        let joined_before = before_parts.join(" ");
+        let total_b = joined_before.chars().count();
+        let context_before: String = if total_b > 48 {
+            joined_before.chars().skip(total_b - 48).collect()
+        } else {
+            joined_before
+        };
+
+        // Gather up to ~48 chars of context after selection end
+        let mut after_parts: Vec<&str> = Vec::new();
+        let mut after_chars = 0usize;
+        let last_line = &self.text_lines[end_line];
+        let last_n = last_line.char_bytes.len().saturating_sub(1);
+        let last_c1 = if end.0 == end_line {
+            end.1.min(last_n)
+        } else {
+            last_n
+        };
+        if last_c1 < last_n {
+            let suffix = &last_line.text[last_line.char_bytes[last_c1]..];
+            after_chars += suffix.chars().count();
+            after_parts.push(suffix);
+        }
+        let mut r_li = end_line + 1;
+        while r_li < self.text_lines.len() && after_chars < 48 {
+            let next = &self.text_lines[r_li].text;
+            if !next.is_empty() {
+                after_chars += next.chars().count() + 1;
+                after_parts.push(next);
+            }
+            r_li += 1;
+        }
+        let joined_after = after_parts.join(" ");
+        let context_after: String = joined_after.chars().take(48).collect();
+
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for &[rx, ry, rw, rh] in &rects_logical {
+            min_x = min_x.min(rx);
+            min_y = min_y.min(ry);
+            max_x = max_x.max(rx + rw);
+            max_y = max_y.max(ry + rh);
+        }
+        let anchor_rect_logical = [min_x, min_y, (max_x - min_x).max(2.0), (max_y - min_y).max(2.0)];
+
+        Some(ExtractedSelection {
+            selected_text,
+            context_before,
+            context_after,
+            rects_logical,
+            anchor_rect_logical,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +404,20 @@ impl PreviewRenderCache {
     pub fn drain_dropped_images(&mut self, window: &mut Window, cx: &mut App) {
         for img in self.pending_drop.drain(..) {
             cx.drop_image(img, Some(window));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for snap in self.entries.drain(..) {
+            for p in &snap.pages {
+                let already_queued = self
+                    .pending_drop
+                    .iter()
+                    .any(|q| Arc::ptr_eq(q, &p.sharp_image));
+                if !already_queued {
+                    self.pending_drop.push(p.sharp_image.clone());
+                }
+            }
         }
     }
 }
@@ -627,6 +875,7 @@ pub fn render_document_snapshot_incremental(
                     sharp_image: existing.sharp_image.clone(),
                     base_bitmap: existing.base_bitmap.clone(),
                     blur_pyramid: Some(pyr),
+                    text_lines: existing.text_lines.clone(),
                 }));
             }
             continue;
@@ -666,6 +915,7 @@ pub fn render_document_snapshot_incremental(
             );
         }
         let search_seen_delta = search_state.seen.saturating_sub(search_seen_before);
+        let text_lines = Arc::new(build_rendered_text_lines(&cmds, font_measurer));
 
         let paper_h = (cur_y + pad_y).max(paper_min_h);
         let footer_h = if show_page_footer { 24.0 } else { 0.0 };
@@ -713,6 +963,7 @@ pub fn render_document_snapshot_incremental(
             sharp_image,
             base_bitmap,
             blur_pyramid,
+            text_lines,
         }));
     }
 
@@ -749,6 +1000,7 @@ pub fn upgrade_snapshot_pyramids(
                     sharp_image: page.sharp_image.clone(),
                     base_bitmap: page.base_bitmap.clone(),
                     blur_pyramid: Some(pyr),
+                    text_lines: page.text_lines.clone(),
                 })
             }
         })
@@ -2558,16 +2810,93 @@ fn paint_page_bgra(
     buf
 }
 
+fn build_rendered_text_lines(
+    cmds: &[PageDrawCmd],
+    measurer: &mut FontMeasurer,
+) -> Vec<RenderedTextLine> {
+    let mut out = Vec::new();
+    for cmd in cmds {
+        let PageDrawCmd::TextLine { x, y, runs } = cmd else {
+            continue;
+        };
+        let mut text = String::new();
+        let mut char_x = vec![*x];
+        let mut char_bytes = vec![0usize];
+        let mut cur_x = *x;
+        let mut max_fs = 0.0f32;
+
+        for run in runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            max_fs = max_fs.max(run.font_size);
+            let run_w = measurer.measure_width(
+                &run.text,
+                run.font_family,
+                run.font_size,
+                run.bold,
+                run.italic,
+            );
+            let mut raw_chars: Vec<(char, f32)> = Vec::with_capacity(run.text.len());
+            let mut raw_sum = 0.0f32;
+            for ch in run.text.chars() {
+                let norm_ch = if ch == '\u{00A0}' { ' ' } else { ch };
+                let cw = measurer.measure_char_width(
+                    norm_ch,
+                    run.font_family,
+                    run.font_size,
+                    run.bold,
+                    run.italic,
+                );
+                raw_sum += cw;
+                raw_chars.push((norm_ch, cw));
+            }
+            let scale_w = if raw_sum > 0.001 {
+                run_w / raw_sum
+            } else {
+                1.0
+            };
+            for (ch, cw) in raw_chars {
+                text.push(ch);
+                cur_x += cw * scale_w;
+                char_x.push(cur_x);
+                char_bytes.push(text.len());
+            }
+        }
+
+        if text.is_empty() || max_fs <= 0.0 {
+            continue;
+        }
+        let h = max_fs * 1.28;
+        let w = (cur_x - *x).max(0.0);
+        out.push(RenderedTextLine {
+            x: *x,
+            y: *y,
+            w,
+            h,
+            font_size: max_fs,
+            text,
+            char_x,
+            char_bytes,
+        });
+    }
+    out
+}
+
 #[cfg(target_os = "windows")]
 type FontMeasurer = win32_raster::Win32FontMeasurer;
 
 #[cfg(not(target_os = "windows"))]
-struct FontMeasurer;
+struct FontMeasurer {
+    char_widths: HashMap<(RasterFontFamily, u32, bool, bool, char), f32>,
+}
 
 #[cfg(not(target_os = "windows"))]
 impl FontMeasurer {
     fn new() -> Self {
-        Self
+        Self {
+            char_widths: HashMap::new(),
+        }
     }
     fn measure_width(
         &mut self,
@@ -2589,6 +2918,24 @@ impl FontMeasurer {
             RasterFontFamily::Sans => 0.48,
         };
         text.chars().count() as f32 * font_size * factor
+    }
+    fn measure_char_width(
+        &mut self,
+        ch: char,
+        font_family: RasterFontFamily,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+    ) -> f32 {
+        let key = (font_family, font_size.to_bits(), bold, italic, ch);
+        if let Some(&w) = self.char_widths.get(&key) {
+            return w;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let w = self.measure_width(s, font_family, font_size, bold, italic);
+        self.char_widths.insert(key, w);
+        w
     }
 }
 
@@ -2788,6 +3135,7 @@ mod win32_raster {
     pub struct Win32FontMeasurer {
         hdc: Hdc,
         cache: FontCache,
+        char_widths: HashMap<(RasterFontFamily, i32, bool, bool, char), f32>,
     }
 
     impl Win32FontMeasurer {
@@ -2796,7 +3144,45 @@ mod win32_raster {
             Self {
                 hdc,
                 cache: FontCache::new(),
+                char_widths: HashMap::new(),
             }
+        }
+
+        pub fn measure_char_width(
+            &mut self,
+            ch: char,
+            font_family: RasterFontFamily,
+            font_size: f32,
+            bold: bool,
+            italic: bool,
+        ) -> f32 {
+            let ch = if ch == '\u{00A0}' { ' ' } else { ch };
+            let measure_scale = 4.0f32;
+            let px_h = (font_size * measure_scale).round().max(8.0) as i32;
+            let key = (font_family, px_h, bold, italic, ch);
+            if let Some(&w) = self.char_widths.get(&key) {
+                return w;
+            }
+            if self.hdc.is_null() {
+                return font_size * 0.48;
+            }
+            let hf = self
+                .cache
+                .get_or_create(font_family, px_h, bold, italic, ANTIALIASED_QUALITY);
+            if hf.is_null() {
+                return font_size * 0.48;
+            }
+            let mut u16_buf = [0u16; 2];
+            let utf16 = ch.encode_utf16(&mut u16_buf);
+            let mut sz = Size { cx: 0, cy: 0 };
+            unsafe {
+                let old = SelectObject(self.hdc, hf);
+                GetTextExtentPoint32W(self.hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
+                SelectObject(self.hdc, old);
+            }
+            let w = (sz.cx as f32) / measure_scale;
+            self.char_widths.insert(key, w);
+            w
         }
 
         pub fn measure_width(
@@ -2822,7 +3208,14 @@ mod win32_raster {
             if hf.is_null() {
                 return text.chars().count() as f32 * font_size * 0.48;
             }
-            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let norm;
+            let measure_text = if text.contains('\u{00A0}') {
+                norm = text.replace('\u{00A0}', " ");
+                norm.as_str()
+            } else {
+                text
+            };
+            let utf16: Vec<u16> = measure_text.encode_utf16().collect();
             let mut sz = Size { cx: 0, cy: 0 };
             unsafe {
                 let old = SelectObject(self.hdc, hf);
@@ -2922,7 +3315,14 @@ mod win32_raster {
                         continue;
                     }
                     let old_font = SelectObject(hdc, hf);
-                    let utf16: Vec<u16> = run.text.encode_utf16().collect();
+                    let norm;
+                    let draw_text = if run.text.contains('\u{00A0}') {
+                        norm = run.text.replace('\u{00A0}', " ");
+                        norm.as_str()
+                    } else {
+                        run.text.as_str()
+                    };
+                    let utf16: Vec<u16> = draw_text.encode_utf16().collect();
                     let mut sz = Size { cx: 0, cy: 0 };
                     GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz);
 
@@ -3364,6 +3764,153 @@ Hello world from \textbf{Prism} local preview!
                 .iter()
                 .all(|img| !Arc::ptr_eq(img, &shared_last_img)),
             "must not drop GPU image still reused by active snapshot"
+        );
+    }
+
+    #[test]
+    fn rendered_page_text_geometry_supports_hit_test_word_and_selection() {
+        let tex = r"\documentclass{article}
+\begin{document}
+\section{Overview}
+Hello Prism world from local editor.
+Second line of text here.
+\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key,
+            &cfg,
+        );
+        let page = &snap.pages[0];
+        assert!(page.text_lines.len() >= 2);
+        let body_idx = page
+            .text_lines
+            .iter()
+            .position(|l| l.text.contains("Prism"))
+            .expect("should have body line containing Prism");
+        let line = &page.text_lines[body_idx];
+        assert_eq!(line.char_x.len(), line.text.chars().count() + 1);
+        assert_eq!(line.char_bytes.len(), line.text.chars().count() + 1);
+
+        let prism_char = line.text.find("Prism").unwrap();
+        let probe_x = (line.char_x[prism_char] + line.char_x[prism_char + 2]) * 0.5;
+        let probe_y = line.y + line.h * 0.5;
+        let hit = page.hit_test_char(probe_x, probe_y).expect("hit_test_char should hit line");
+        assert_eq!(hit.0, body_idx);
+
+        let (ws, we) = page.word_range_at(hit.0, hit.1).expect("word_range_at should find Prism");
+        assert_eq!(&line.text[line.char_bytes[ws]..line.char_bytes[we]], "Prism");
+
+        let sel = page
+            .extract_selection((body_idx, ws), (body_idx, we))
+            .expect("extract_selection should succeed");
+        assert_eq!(sel.selected_text, "Prism");
+        assert!(sel.context_before.contains("Hello"));
+        assert!(sel.context_after.contains("world"));
+        assert_eq!(sel.rects_logical.len(), 1);
+    }
+
+    #[test]
+    fn preview_render_cache_clear_queues_pending_drops_and_empties_entries() {
+        let tex = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = Arc::new(render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key.clone(),
+            &cfg,
+        ));
+        let mut cache = PreviewRenderCache::new();
+        cache.insert(snap);
+        assert!(cache.get(&key).is_some());
+        cache.clear();
+        assert!(cache.get(&key).is_none());
+        assert_eq!(cache.pending_drop.len(), 1);
+    }
+
+    #[test]
+    fn explicit_escaped_spaces_are_preserved_in_rendered_text_lines() {
+        let tex = "\\documentclass{article}\n\\begin{document}\nHello \\ \\ world.\n\\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "main.tex",
+            tex,
+            &["main.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+        let snap = render_document_snapshot(
+            Path::new("."),
+            &compile,
+            &[compile.doc.blocks.clone()],
+            key,
+            &cfg,
+        );
+        let has_three_spaces = snap.pages[0]
+            .text_lines
+            .iter()
+            .any(|l| l.text.contains("Hello   world."));
+        assert!(
+            has_three_spaces,
+            "expected explicit spaces to render as three spaces, got: {:?}",
+            snap.pages[0]
+                .text_lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
         );
     }
 }

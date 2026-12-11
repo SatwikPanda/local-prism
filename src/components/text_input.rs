@@ -14,6 +14,7 @@ actions!(
     prism_text_input,
     [
         TiBackspace,
+        TiBackspaceWord,
         TiDelete,
         TiLeft,
         TiRight,
@@ -33,6 +34,8 @@ actions!(
 pub fn bind_text_input_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", TiBackspace, Some("PrismTextInput")),
+        KeyBinding::new("ctrl-backspace", TiBackspaceWord, Some("PrismTextInput")),
+        KeyBinding::new("alt-backspace", TiBackspaceWord, Some("PrismTextInput")),
         KeyBinding::new("delete", TiDelete, Some("PrismTextInput")),
         KeyBinding::new("left", TiLeft, Some("PrismTextInput")),
         KeyBinding::new("right", TiRight, Some("PrismTextInput")),
@@ -70,6 +73,7 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    scroll_x: Pixels,
     text_color: Hsla,
     placeholder_color: Hsla,
     font_size: f32,
@@ -89,6 +93,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            scroll_x: px(0.0),
             text_color: color(TEXT_PRIMARY),
             placeholder_color: color(TEXT_PLACEHOLDER),
             font_size: 14.0,
@@ -111,11 +116,18 @@ impl TextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.0);
         cx.notify();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_text("", cx);
+    }
+
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
     }
 
     fn left(&mut self, _: &TiLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -167,6 +179,19 @@ impl TextInput {
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn backspace_word(&mut self, _: &TiBackspaceWord, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let cursor = self.cursor_offset();
+            let prev = crate::components::code_editor::prev_word_boundary(&self.content, cursor);
+            if prev == cursor {
+                return;
+            }
+            self.selected_range = prev..cursor;
+        }
+        self.selection_reversed = false;
         self.replace_text_in_range(None, "", window, cx);
     }
 
@@ -256,7 +281,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -455,6 +480,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for SingleLineTextElement {
@@ -557,32 +583,43 @@ impl Element for SingleLineTextElement {
             shaped.x_for_index(cursor.min(shaped.text.len()))
         };
 
+        let avail_w = (bounds.size.width - px(4.0)).max(px(12.0));
+        let max_scroll_x = (shaped.width - avail_w).max(px(0.0));
+        let mut next_scroll_x = input.scroll_x.clamp(px(0.0), max_scroll_x);
+        if cursor_pos - next_scroll_x > avail_w {
+            next_scroll_x = (cursor_pos - avail_w).clamp(px(0.0), max_scroll_x);
+        } else if cursor_pos < next_scroll_x {
+            next_scroll_x = cursor_pos.clamp(px(0.0), max_scroll_x);
+        }
+
         let (selection, cursor_quad) = if is_empty || selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top() + px(1.0)),
+                        point(bounds.left() + cursor_pos - next_scroll_x, bounds.top() + px(1.0)),
                         size(px(1.5), (bounds.bottom() - bounds.top() - px(2.0)).max(px(12.0))),
                     ),
                     color(TEXT_PRIMARY),
                 )),
             )
         } else {
+            let sel_x0 = (bounds.left() + shaped.x_for_index(selected_range.start) - next_scroll_x)
+                .clamp(bounds.left(), bounds.right());
+            let sel_x1 = (bounds.left() + shaped.x_for_index(selected_range.end) - next_scroll_x)
+                .clamp(bounds.left(), bounds.right());
             (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + shaped.x_for_index(selected_range.start),
-                            bounds.top(),
+                if sel_x1 > sel_x0 {
+                    Some(fill(
+                        Bounds::from_corners(
+                            point(sel_x0, bounds.top()),
+                            point(sel_x1, bounds.bottom()),
                         ),
-                        point(
-                            bounds.left() + shaped.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    color_alpha(0x3f79ba66),
-                )),
+                        color_alpha(0x3f79ba66),
+                    ))
+                } else {
+                    None
+                },
                 None,
             )
         };
@@ -591,6 +628,7 @@ impl Element for SingleLineTextElement {
             line: Some(shaped),
             cursor: cursor_quad,
             selection,
+            scroll_x: next_scroll_x,
         }
     }
 
@@ -614,7 +652,12 @@ impl Element for SingleLineTextElement {
             window.paint_quad(selection);
         }
         if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            let _ = line.paint(
+                point(bounds.left() - prepaint.scroll_x, bounds.top()),
+                window.line_height(),
+                window,
+                cx,
+            );
             let is_focused = focus_handle.is_focused(window);
             if is_focused && let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
@@ -622,6 +665,7 @@ impl Element for SingleLineTextElement {
             self.input.update(cx, |input, _cx| {
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
+                input.scroll_x = prepaint.scroll_x;
             });
         }
     }
@@ -636,6 +680,7 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::backspace_word))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))

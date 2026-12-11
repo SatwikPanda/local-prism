@@ -12,7 +12,9 @@ use crate::app::{
 };
 use crate::assets::icon;
 use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
-use crate::components::pdf_preview::{PdfPreviewActions, PdfPreviewViewState, render_pdf_preview};
+use crate::components::pdf_preview::{
+    PdfPreviewActions, PdfPreviewViewState, PreviewInlineEditView, render_pdf_preview,
+};
 use crate::components::tools_panel::{ToolsPanelActions, render_tools_panel};
 use crate::models::{
     OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
@@ -433,6 +435,23 @@ pub fn render_workspace(
                             scroll_x: ws.pdf_scroll_x,
                             scroll_y: ws.pdf_scroll_y,
                             viewport_size: ws.pdf_viewport_size.clone(),
+                            page_placements: ws.pdf_page_placements.clone(),
+                            selection_highlights: ws
+                                .pdf_selection_rects
+                                .as_ref()
+                                .map(|(p, r)| (*p, r.as_slice()))
+                                .or_else(|| {
+                                    ws.active_preview_edit
+                                        .as_ref()
+                                        .map(|e| (e.page_idx, e.selection_rects_logical.as_slice()))
+                                }),
+                            inline_edit: ws.active_preview_edit.as_ref().map(|e| {
+                                PreviewInlineEditView {
+                                    page_idx: e.page_idx,
+                                    anchor_rect_logical: e.anchor_rect_logical,
+                                    input: &ws.preview_edit_input,
+                                }
+                            }),
                         },
                         PdfPreviewActions {
                             on_toggle_page_style_menu: {
@@ -453,6 +472,12 @@ pub fn render_workspace(
                                         }
                                         cx.notify();
                                     });
+                                })
+                            },
+                            on_refresh_pdf: {
+                                let e = app_entity.clone();
+                                Rc::new(move |window, cx| {
+                                    e.update(cx, |this, cx| this.refresh_pdf_preview(window, cx));
                                 })
                             },
                             on_download_pdf: {
@@ -626,6 +651,26 @@ pub fn render_workspace(
                                     e.update(cx, |this, cx| {
                                         this.on_preview_scroll_wheel(event, window, cx);
                                     });
+                                })
+                            },
+                            on_preview_page_mouse_down: {
+                                let e = app_entity.clone();
+                                Rc::new(move |page_idx, ev, window, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.on_preview_page_mouse_down(page_idx, ev, window, cx);
+                                    });
+                                })
+                            },
+                            on_commit_preview_edit: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.commit_preview_edit(cx));
+                                })
+                            },
+                            on_cancel_preview_edit: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.cancel_preview_edit(cx));
                                 })
                             },
                         },

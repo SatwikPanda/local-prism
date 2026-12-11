@@ -193,14 +193,24 @@ pub fn spans_plain_text(spans: &[InlineSpan]) -> String {
             | InlineSpan::SmallCaps(t)
             | InlineSpan::Math(t)
             | InlineSpan::Superscript(t)
-            | InlineSpan::Subscript(t) => out.push_str(t),
-            InlineSpan::Run { text, .. } => out.push_str(text),
-            InlineSpan::Link { label, .. } => out.push_str(label),
+            | InlineSpan::Subscript(t) => push_normalized_plain(&mut out, t),
+            InlineSpan::Run { text, .. } => push_normalized_plain(&mut out, text),
+            InlineSpan::Link { label, .. } => push_normalized_plain(&mut out, label),
             InlineSpan::LatexLogo => out.push_str("LaTeX"),
             InlineSpan::LineBreak => out.push('\n'),
         }
     }
     out
+}
+
+fn push_normalized_plain(out: &mut String, s: &str) {
+    if s.contains('\u{00A0}') {
+        for ch in s.chars() {
+            out.push(if ch == '\u{00A0}' { ' ' } else { ch });
+        }
+    } else {
+        out.push_str(s);
+    }
 }
 
 pub fn parse_outline(source: &str) -> Vec<OutlineEntry> {
@@ -2303,8 +2313,13 @@ fn parse_inline_into(text: &str, spans: &mut Vec<InlineSpan>, mut scope: InlineS
                     i += 2;
                     continue;
                 }
-                b',' | b';' | b':' | b' ' => {
+                b',' | b';' | b':' => {
                     plain.push(' ');
+                    i += 2;
+                    continue;
+                }
+                b' ' => {
+                    plain.push('\u{00A0}');
                     i += 2;
                     continue;
                 }
@@ -2688,7 +2703,7 @@ fn collapse_inline_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = false;
     for ch in s.chars() {
-        if ch.is_whitespace() {
+        if ch.is_ascii_whitespace() {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;

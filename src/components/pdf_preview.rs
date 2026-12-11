@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Bounds, Corners, Div, ElementId, Entity, FontStyle, FontWeight, HighlightStyle,
-    Hsla, MouseButton, Pixels, ScrollWheelEvent, StrikethroughStyle, StyledText, UnderlineStyle,
-    WindowControlArea, canvas, div, font, img, prelude::*, px,
+    AnyElement, Bounds, Corners, CursorStyle, Div, ElementId, Entity, FontStyle, FontWeight,
+    HighlightStyle, Hsla, MouseButton, MouseDownEvent, Pixels, ScrollWheelEvent, StrikethroughStyle,
+    StyledText, UnderlineStyle, WindowControlArea, canvas, div, fill, font, img, point,
+    prelude::*, px, size,
 };
 
 use crate::anim;
@@ -28,6 +29,12 @@ use crate::theme::{
     N450, N50, N600, N700, N800, N900, N950, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
     color_alpha, paper_shadow, radius_pill,
 };
+
+pub struct PreviewInlineEditView<'a> {
+    pub page_idx: usize,
+    pub anchor_rect_logical: [f32; 4],
+    pub input: &'a Entity<TextInput>,
+}
 
 pub struct PdfPreviewViewState<'a> {
     pub zoom: ZoomLevel,
@@ -50,11 +57,15 @@ pub struct PdfPreviewViewState<'a> {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub viewport_size: Rc<Cell<[f32; 2]>>,
+    pub page_placements: Rc<RefCell<Vec<PagePlacement>>>,
+    pub selection_highlights: Option<(usize, &'a [[f32; 4]])>,
+    pub inline_edit: Option<PreviewInlineEditView<'a>>,
 }
 
 pub struct PdfPreviewActions {
     pub on_toggle_page_style_menu: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_toggle_fullscreen: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    pub on_refresh_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_download_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_toggle_more_menu: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_rotate_ccw: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
@@ -70,6 +81,10 @@ pub struct PdfPreviewActions {
     pub on_next_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_go_to_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_scroll_wheel_preview: Rc<dyn Fn(&ScrollWheelEvent, &mut gpui::Window, &mut gpui::App)>,
+    pub on_preview_page_mouse_down:
+        Rc<dyn Fn(usize, &MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
+    pub on_commit_preview_edit: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    pub on_cancel_preview_edit: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
 }
 
 /// Computes the vertical scroll offset (logical px) needed to bring `page_1based` to the top
@@ -341,7 +356,8 @@ pub fn render_pdf_preview(
     };
 
     let show_page_footer = state.preview_layout == PreviewLayout::Segmented && total_pages > 1;
-    let placements: Rc<RefCell<Vec<PagePlacement>>> = Rc::new(RefCell::new(Vec::new()));
+    let placements = state.page_placements.clone();
+    placements.borrow_mut().clear();
     let mut page_cards: Vec<AnyElement> = Vec::with_capacity(page_slices.len());
 
     if let Some(snapshot) = state.rendered_snapshot.clone() {
@@ -355,12 +371,109 @@ pub fn render_pdf_preview(
             let display_h = page_asset.logical_h * ratio;
             let sharp_img = page_asset.sharp_image.clone();
             let placements_ref = placements.clone();
+            let on_page_down = actions.on_preview_page_mouse_down.clone();
+            let page_sel_rects: Vec<[f32; 4]> = match state.selection_highlights {
+                Some((sel_page, rects)) if sel_page == p_idx => rects.to_vec(),
+                _ => Vec::new(),
+            };
+
+            let inline_popover = match &state.inline_edit {
+                Some(edit) if edit.page_idx == p_idx => {
+                    let popover_w = 290.0f32.min((display_w - 16.0).max(180.0));
+                    let popover_h = 38.0f32;
+                    let raw_x = edit.anchor_rect_logical[0] * ratio;
+                    let pop_x = raw_x.clamp(8.0, (display_w - popover_w - 8.0).max(8.0));
+                    let anchor_top = edit.anchor_rect_logical[1] * ratio;
+                    let anchor_bottom =
+                        (edit.anchor_rect_logical[1] + edit.anchor_rect_logical[3]) * ratio;
+                    let pop_y = if anchor_bottom + 6.0 + popover_h <= display_h - 8.0 {
+                        anchor_bottom + 6.0
+                    } else {
+                        (anchor_top - popover_h - 6.0).max(8.0)
+                    };
+                    let on_commit = actions.on_commit_preview_edit.clone();
+                    let on_cancel = actions.on_cancel_preview_edit.clone();
+
+                    Some(
+                        div()
+                            .id(("preview-inline-edit-popover", p_idx))
+                            .absolute()
+                            .left(px(pop_x))
+                            .top(px(pop_y))
+                            .w(px(popover_w))
+                            .h(px(popover_h))
+                            .px(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(color(BG_APP))
+                            .border_1()
+                            .border_color(color(N700))
+                            .shadow(paper_shadow())
+                            .occlude()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(icon("pencil", 13.0, color(TEXT_TERTIARY)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(edit.input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("preview-inline-commit")
+                                    .size(px(24.0))
+                                    .rounded(radius_pill())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(N800)))
+                                    .active(|s| s.opacity(0.72))
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        on_commit(w, cx);
+                                    })
+                                    .child(icon("check", 13.0, color(TEXT_PRIMARY))),
+                            )
+                            .child(
+                                div()
+                                    .id("preview-inline-cancel")
+                                    .size(px(24.0))
+                                    .rounded(radius_pill())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(N800)))
+                                    .active(|s| s.opacity(0.72))
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        on_cancel(w, cx);
+                                    })
+                                    .child(icon("close", 12.0, color(TEXT_SECONDARY))),
+                            ),
+                    )
+                }
+                _ => None,
+            };
 
             let tile = div()
+                .id(("pdf-page-tile", p_idx))
                 .relative()
                 .w(px(display_w))
                 .h(px(display_h))
                 .flex_shrink_0()
+                .cursor(CursorStyle::IBeam)
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_page_down(p_idx, ev, w, cx);
+                })
                 .child(
                     canvas(
                         move |bounds, _, _| {
@@ -377,10 +490,23 @@ pub fn render_pdf_preview(
                                 0,
                                 false,
                             );
+                            for &[rx, ry, rw, rh] in &page_sel_rects {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            bounds.origin.x + px(rx * ratio),
+                                            bounds.origin.y + px(ry * ratio),
+                                        ),
+                                        size(px(rw * ratio), px(rh * ratio)),
+                                    ),
+                                    color_alpha(0x3b82f650),
+                                ));
+                            }
                         },
                     )
                     .size_full(),
                 )
+                .when_some(inline_popover, |d, pop| d.child(pop))
                 .into_any_element();
             page_cards.push(tile);
         }
@@ -588,6 +714,7 @@ fn render_preview_toolbar(
 ) -> Div {
     let on_toggle_page_style_menu = actions.on_toggle_page_style_menu.clone();
     let on_toggle_fullscreen = actions.on_toggle_fullscreen.clone();
+    let on_refresh_pdf = actions.on_refresh_pdf.clone();
     let on_download_pdf = actions.on_download_pdf.clone();
     let on_toggle_more_menu = actions.on_toggle_more_menu.clone();
 
@@ -681,6 +808,22 @@ fn render_preview_toolbar(
                                     "Fullscreen"
                                 }),
                         ),
+                )
+                .child(
+                    div()
+                        .id("refresh-pdf-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.0))
+                        .rounded(radius_pill())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(BORDER_PREVIEW)))
+                        .active(|s| s.opacity(0.72))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_refresh_pdf(w, cx);
+                        })
+                        .child(icon("refresh", 15.0, color(N900))),
                 )
                 .child(
                     div()
