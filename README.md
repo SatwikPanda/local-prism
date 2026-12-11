@@ -61,16 +61,21 @@ cargo test
 
 ## Project Structure
 
+Each directory contains an `AGENTS.md` context file describing its purpose, files, invariants, and child modules (starting at [AGENTS.md](AGENTS.md)).
+
 ```text
+├── AGENTS.md            # Root context guide for codebase navigation
 ├── .github/workflows/   # GitHub Actions CI and Release workflows
-├── assets/              # Embedded fonts and SVG UI icons
+├── assets/              # Embedded fonts, SVG UI icons, and Windows app icon
+├── packaging/           # Windows Inno Setup script and release packager
 ├── src/
 │   ├── app.rs           # Application state, shortcuts, compilation, and preview sync
-│   ├── blur.rs          # Progressive Gaussian blur pyramids
-│   ├── pdf_raster.rs    # HiDPI page rasterizer & selectable text line geometry
-│   ├── storage.rs       # Local project & snapshot persistence
-│   ├── components/      # Code editor, text input, PDF preview, titlebar, tools, AI dock
-│   ├── latex/           # LaTeX parser, highlighter, compiler, PDF export, source sync
+│   ├── models.rs        # Shared domain structs, enums, and settings models
+│   ├── components/      # Code editor, text input, PDF preview, titlebar, tools, AI dock, settings
+│   ├── latex/           # LaTeX parser, highlighter, compiler, PDF export, diff, source sync
+│   ├── render/          # Off-thread HiDPI PDF rasterizer & progressive Gaussian blur pyramids
+│   ├── services/        # Local storage, Windows DPAPI secret vault, multi-provider AI client
+│   ├── ui/              # Theme tokens, embedded PrismAssets, animations, smooth scroll
 │   └── views/           # Dashboard and workspace layouts
 ├── dev.ps1 / dev.cmd    # Windows development hot-reload scripts
 └── Cargo.toml           # Crate manifest (Rust 2024)
@@ -79,7 +84,8 @@ cargo test
 ## CI/CD & Releases
 
 - **CI (`.github/workflows/ci.yml`)**: Runs `cargo test --locked` and `cargo build --release --locked` on `windows-latest` for every push and pull request targeting `main`.
-- **Release (`.github/workflows/release.yml`)**: Runs on `v*` tag pushes, manual `workflow_dispatch`, or pushes to `main` whose `Cargo.toml` version tag (`v<version>`) does not yet exist. Builds the release binary, runs tests, and publishes a GitHub Release with:
+- **Release (`.github/workflows/release.yml`)**: Runs on `v*` tag pushes, manual `workflow_dispatch`, or pushes to `main` whose `Cargo.toml` version tag (`v<version>`) does not yet exist. Runs tests, builds the release binary, compiles the Windows installer via Inno Setup, and publishes a GitHub Release with:
+  - `prism-local-<tag>-windows-x86_64-setup.exe` (Windows installer)
   - `prism-local-<tag>-windows-x86_64.zip` (`prism-local.exe` + `README.md`)
   - `prism-local.exe`
   - `SHA256SUMS.txt`

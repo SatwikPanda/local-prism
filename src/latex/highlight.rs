@@ -1,6 +1,6 @@
 use gpui::{Font, Hsla, TextRun};
 
-use crate::theme::{
+use crate::ui::theme::{
     SYNTAX_COMMAND, SYNTAX_COMMENT, SYNTAX_DELIM, SYNTAX_MATH, SYNTAX_OPTION, SYNTAX_PLAIN, color,
 };
 
@@ -182,7 +182,7 @@ fn is_math_command(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::EXAMPLE_MAIN_TEX;
+    use crate::services::storage::EXAMPLE_MAIN_TEX;
     use gpui::font;
 
     #[test]

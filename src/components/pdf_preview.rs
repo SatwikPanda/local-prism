@@ -12,9 +12,9 @@ use gpui::{
     prelude::*, px, size,
 };
 
-use crate::anim;
-use crate::assets::icon;
-use crate::blur::{
+use crate::ui::anim;
+use crate::ui::assets::icon;
+use crate::render::blur::{
     GaussianPyramid, PageBaseBitmap, PagePlacement, PreviewBlurCache, ProgressiveBlurConfig,
 };
 use crate::components::text_input::TextInput;
@@ -23,8 +23,8 @@ use crate::latex::parser::{
     ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, ListItem, TableRow, spans_plain_text,
 };
 use crate::models::{PageSize, PreviewLayout, ZoomLevel};
-use crate::pdf_raster::RenderedDocumentSnapshot;
-use crate::theme::{
+use crate::render::pdf_raster::RenderedDocumentSnapshot;
+use crate::ui::theme::{
     BG_APP, BG_PREVIEW, BG_PREVIEW_SURROUND, BORDER_PREVIEW, FONT_MONO, FONT_SERIF, N200, N300,
     N450, N50, N600, N700, N800, N900, N950, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
     color_alpha, paper_shadow, radius_pill,

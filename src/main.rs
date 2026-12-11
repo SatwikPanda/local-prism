@@ -1,16 +1,10 @@
-mod ai;
-mod anim;
 mod app;
-mod assets;
-mod blur;
 mod components;
 mod latex;
 mod models;
-mod pdf_raster;
-mod secure_store;
-mod smooth_scroll;
-mod storage;
-mod theme;
+mod render;
+mod services;
+mod ui;
 mod views;
 
 use gpui::{
@@ -19,9 +13,9 @@ use gpui::{
 };
 
 use crate::app::{PrismApp, bind_app_keys};
-use crate::assets::PrismAssets;
 use crate::components::code_editor::bind_code_editor_keys;
 use crate::components::text_input::bind_text_input_keys;
+use crate::ui::assets::PrismAssets;
 
 fn main() {
     Application::new()
@@ -31,7 +25,7 @@ fn main() {
                 eprintln!("failed to load bundled fonts: {err:#}");
             }
             let available_fonts = cx.text_system().all_font_names();
-            crate::theme::init_ui_font_family(&available_fonts);
+            crate::ui::theme::init_ui_font_family(&available_fonts);
 
             bind_app_keys(cx);
             bind_text_input_keys(cx);

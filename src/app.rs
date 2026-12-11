@@ -14,18 +14,18 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::ai::{
+use crate::services::ai::{
     AiChatRequest, AiDocumentContext, DiscoveredModel, fetch_available_models, parse_http_url,
     send_ai_latex_edit, test_ai_connection, validate_model_name,
 };
-use crate::anim;
-use crate::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
-use crate::pdf_raster::{
+use crate::ui::anim;
+use crate::render::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
+use crate::render::pdf_raster::{
     PREWARM_ZOOM_PERCENTS, PreviewRenderCache, PreviewZoomKey, RenderedDocumentSnapshot,
     quantize_paper_width, render_document_snapshot, render_document_snapshot_incremental,
     upgrade_snapshot_pyramids,
 };
-use crate::smooth_scroll::SmoothScrollRegistry;
+use crate::ui::smooth_scroll::SmoothScrollRegistry;
 
 use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
 use crate::components::pdf_preview::{
@@ -48,8 +48,8 @@ use crate::models::{
     ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel,
     is_image_file,
 };
-use crate::storage::LocalStorage;
-use crate::theme::{
+use crate::services::storage::LocalStorage;
+use crate::ui::theme::{
     BG_ACTIVE, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N900, TEXT_PRIMARY,
     TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill, ui_font_family,
 };

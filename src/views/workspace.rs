@@ -5,12 +5,12 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::anim;
+use crate::ui::anim;
 use crate::app::{
     ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PendingAiDiff, PrismApp,
     SplitterKind, WorkspaceState, clamp_right_pane_width,
 };
-use crate::assets::icon;
+use crate::ui::assets::icon;
 use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
 use crate::components::pdf_preview::{
     PdfPreviewActions, PdfPreviewViewState, PreviewInlineEditView, render_pdf_preview,
@@ -21,8 +21,8 @@ use crate::latex::diff::DiffLineKind;
 use crate::models::{
     OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
 };
-use crate::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
-use crate::theme::{
+use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
+use crate::ui::theme::{
     ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
     BORDER_DIVIDER, BORDER_INPUT, FONT_MONO, N50, N150, N700, N800, N900, TEXT_PRIMARY,
     TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color,

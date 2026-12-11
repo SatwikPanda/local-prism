@@ -1,7 +1,7 @@
 use gpui::{Div, Window, WindowControlArea, div, prelude::*, px};
 
-use crate::assets::icon;
-use crate::theme::{BORDER_PREVIEW, N100, N150, N200, N900, color, color_alpha};
+use crate::ui::assets::icon;
+use crate::ui::theme::{BORDER_PREVIEW, N100, N150, N200, N900, color, color_alpha};
 
 pub fn render_floating_window_controls(
     window: &Window,

@@ -2,13 +2,13 @@ use gpui::{
     AnyElement, Context, Div, Focusable, FontWeight, MouseButton, div, img, prelude::*, px,
 };
 
-use crate::ai::parse_http_url;
-use crate::anim;
+use crate::services::ai::parse_http_url;
+use crate::ui::anim;
 use crate::app::{AppScreen, PrismApp};
-use crate::assets::{icon, provider_color_image};
+use crate::ui::assets::{icon, provider_color_image};
 use crate::models::{AiProvider, PageSize, PreviewLayout, TexEngine, is_image_file};
-use crate::smooth_scroll::smooth_scroll_y;
-use crate::theme::{
+use crate::ui::smooth_scroll::smooth_scroll_y;
+use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_SUCCESS, ACCENT_WARNING, N50, N150, TEXT_PRIMARY, TEXT_SECONDARY,
     TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
 };

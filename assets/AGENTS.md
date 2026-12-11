@@ -1,0 +1,27 @@
+# `assets/` — Fonts, Icons & Application Branding
+
+All binary/vector assets bundled into `prism-local.exe` at compile time.
+
+## Structure
+
+- **Root branding**:
+  - `prism_logo.ico`: Multi-size Windows icon embedded into `prism-local.exe` by `build.rs` (`rc.exe`) and used by the Inno Setup installer (`packaging/prism-local.iss`).
+  - `prism_logo.png`: Raster app logo (used in `README.md`).
+  - `prism_logo_app.svg`: Vector app logo.
+- **`fonts/`**:
+  - `DMSans-VariableFont_opsz,wght.ttf`
+  - `DMSans-Italic-VariableFont_opsz,wght.ttf`
+  - Embedded in `src/ui/assets.rs` and registered on startup in `src/main.rs`.
+- **`icons/`**:
+  - Monochrome UI SVGs (`arrow_up.svg`, `chat_agent.svg`, `check.svg`, `chevron_*.svg`, `close.svg`, `copy.svg`, `download.svg`, `error.svg`, `external_link.svg`, `eye*.svg`, `file_*.svg`, `folder.svg`, `fullscreen_*.svg`, `grid_view.svg`, `info.svg`, `list_view.svg`, `lock.svg`, `minus.svg`, `more_horizontal.svg`, `page_layout.svg`, `pencil.svg`, `plus*.svg`, `prism_logo.svg`, `refresh.svg`, `rotate_*.svg`, `search.svg`, `settings.svg`, `sidebar_toggle.svg`, `sort.svg`, `sparkles.svg`, `tools_grid.svg`, `trash.svg`, `warning.svg`, `waveform.svg`, `window_*.svg`, `zoom_fit.svg`).
+  - AI provider icons: monochrome SVGs (`provider_*.svg`) and color PNG badges (`provider_*_color.png` for Gemini, OpenAI, Anthropic, Ollama).
+
+## Adding or Replacing Assets
+
+1. Place the `.svg`, `.png`, or `.ttf` file in the appropriate `assets/` subfolder.
+2. Register it in `src/ui/assets.rs` (`PrismAssets::get_bytes`, `embedded_fonts`, or `provider_color_image`).
+3. If `prism_logo.ico` changes, `build.rs` tracks `cargo:rerun-if-changed=assets/prism_logo.ico` automatically.
+
+## Maintenance Rule
+
+Update this `AGENTS.md` when adding subdirectories or changing asset embedding conventions.

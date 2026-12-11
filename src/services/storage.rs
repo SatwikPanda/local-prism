@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::models::{
     AppSettings, ProjectData, ProjectMeta, ProjectSummary, TexEngine, VersionSnapshot,
 };
-use crate::secure_store::SecureStore;
+use crate::services::secure_store::SecureStore;
 
 pub const EXAMPLE_MAIN_TEX: &str = r#"
 \documentclass[11pt]{article}

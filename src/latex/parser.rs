@@ -3576,7 +3576,7 @@ fn count_words(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::EXAMPLE_MAIN_TEX;
+    use crate::services::storage::EXAMPLE_MAIN_TEX;
 
     #[test]
     fn outline_extracts_prism_sections() {

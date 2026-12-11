@@ -8,23 +8,40 @@ use crate::models::AiProvider;
 
 macro_rules! include_icon {
     ($name:literal) => {
-        include_bytes!(concat!("../assets/icons/", $name, ".svg"))
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/",
+            $name,
+            ".svg"
+        ))
     };
 }
 
-const DM_SANS_REGULAR_TTF: &[u8] =
-    include_bytes!("../assets/fonts/DMSans-VariableFont_opsz,wght.ttf");
-const DM_SANS_ITALIC_TTF: &[u8] =
-    include_bytes!("../assets/fonts/DMSans-Italic-VariableFont_opsz,wght.ttf");
+const DM_SANS_REGULAR_TTF: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/fonts/DMSans-VariableFont_opsz,wght.ttf"
+));
+const DM_SANS_ITALIC_TTF: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/fonts/DMSans-Italic-VariableFont_opsz,wght.ttf"
+));
 
-const PROVIDER_GEMINI_COLOR_PNG: &[u8] =
-    include_bytes!("../assets/icons/provider_gemini_color.png");
-const PROVIDER_OPENAI_COLOR_PNG: &[u8] =
-    include_bytes!("../assets/icons/provider_openai_color.png");
-const PROVIDER_ANTHROPIC_COLOR_PNG: &[u8] =
-    include_bytes!("../assets/icons/provider_anthropic_color.png");
-const PROVIDER_OLLAMA_COLOR_PNG: &[u8] =
-    include_bytes!("../assets/icons/provider_ollama_color.png");
+const PROVIDER_GEMINI_COLOR_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/provider_gemini_color.png"
+));
+const PROVIDER_OPENAI_COLOR_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/provider_openai_color.png"
+));
+const PROVIDER_ANTHROPIC_COLOR_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/provider_anthropic_color.png"
+));
+const PROVIDER_OLLAMA_COLOR_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/provider_ollama_color.png"
+));
 
 pub struct PrismAssets;
 

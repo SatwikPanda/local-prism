@@ -1,12 +1,12 @@
 use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea, div, prelude::*, px};
 
-use crate::anim;
+use crate::ui::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp};
-use crate::assets::icon;
+use crate::ui::assets::icon;
 use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
-use crate::smooth_scroll::smooth_scroll_y;
-use crate::theme::{
+use crate::ui::smooth_scroll::smooth_scroll_y;
+use crate::ui::theme::{
     ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER,
     BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
     menu_shadow, radius_pill,

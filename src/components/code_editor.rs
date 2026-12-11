@@ -13,7 +13,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::latex::highlight::highlight_latex_line;
-use crate::theme::{
+use crate::ui::theme::{
     BG_CODE, BG_PANEL, BORDER_INPUT, FONT_MONO, N450, TEXT_EDITOR_HINT, TEXT_PRIMARY,
     TEXT_SECONDARY, color, color_alpha, radius_pill, ui_font_family,
 };
@@ -91,7 +91,7 @@ pub enum CodeEditorEvent {
     CursorMoved,
 }
 
-use crate::anim::{SCROLL_SETTLE_EPSILON, lenis_damp_step};
+use crate::ui::anim::{SCROLL_SETTLE_EPSILON, lenis_damp_step};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LineRange {

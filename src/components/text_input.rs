@@ -8,7 +8,7 @@ use gpui::{
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
     fill, point, prelude::*, px, relative, size,
 };
-use crate::theme::{TEXT_PLACEHOLDER, TEXT_PRIMARY, color, color_alpha};
+use crate::ui::theme::{TEXT_PLACEHOLDER, TEXT_PRIMARY, color, color_alpha};
 
 actions!(
     prism_text_input,

@@ -2,15 +2,15 @@ use std::rc::Rc;
 
 use gpui::{Div, Entity, FontWeight, MouseButton, WindowControlArea, div, prelude::*, px};
 
-use crate::anim;
-use crate::assets::icon;
+use crate::ui::anim;
+use crate::ui::assets::icon;
 use crate::components::text_input::TextInput;
 use crate::models::{
     CommentFilter, CommentItem, DiagnosticItem, DiagnosticSeverity, DocumentStats, ToolsTab,
     VersionSnapshot, format_relative_long,
 };
-use crate::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
-use crate::theme::{
+use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
+use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_WARNING, AVATAR_RED, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50,
     N600, N700, N800, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, radius_pill,
 };

@@ -8,7 +8,7 @@ use gpui::{
     Stateful, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
-use crate::anim;
+use crate::ui::anim;
 
 const LINE_SCROLL_PX: f32 = 52.0;
 

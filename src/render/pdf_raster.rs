@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{App, RenderImage, Window};
 use image::{Frame, RgbaImage};
 
-use crate::blur::{
+use crate::render::blur::{
     GaussianPyramid, PageBaseBitmap, ProgressiveBlurConfig, build_page_gaussian_pyramid_from_base,
     downsample_page_base_bgra,
 };
 use crate::latex::compiler::CompileResult;
 use crate::latex::parser::{ColAlign, DocBlock, DocStyle, InlineSpan, ListBullet, TableRow};
 use crate::models::{PageSize, PreviewLayout};
-use crate::theme::{BG_PREVIEW_SURROUND, N50, N200, N300, N600, N950};
+use crate::ui::theme::{BG_PREVIEW_SURROUND, N50, N200, N300, N600, N950};
 
 pub const RENDER_SUPERSAMPLE: u32 = 2;
 pub const PREWARM_ZOOM_PERCENTS: [u32; 4] = [75, 100, 150, 200];
@@ -2951,7 +2951,7 @@ mod win32_raster {
     use std::ptr::null_mut;
 
     use super::{PageDrawCmd, RasterFontFamily, RenderedTextLine};
-    use crate::theme::N450;
+    use crate::ui::theme::N450;
 
     type Hdc = *mut c_void;
     type Hbitmap = *mut c_void;
@@ -3485,7 +3485,7 @@ mod win32_raster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blur::{PagePlacement, composite_progressive_blur_strip};
+    use crate::render::blur::{PagePlacement, composite_progressive_blur_strip};
     use crate::latex::compiler::compile_project;
     use crate::models::TexEngine;
 

@@ -2,14 +2,14 @@ use std::rc::Rc;
 
 use gpui::{App, Div, Entity, Focusable, FontWeight, MouseButton, Window, div, prelude::*, px};
 
-use crate::anim;
-use crate::assets::icon;
+use crate::ui::anim;
+use crate::ui::assets::icon;
 use crate::components::text_input::TextInput;
 use crate::models::{
     ChatMessage, ChatRole,
 };
-use crate::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
-use crate::theme::{
+use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
+use crate::ui::theme::{
     BG_APP, BG_CODE, BG_PANEL, BORDER_DIVIDER, N50, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY,
     TEXT_TERTIARY, color, color_alpha, dock_shadow, radius_pill,
 };

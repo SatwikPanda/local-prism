@@ -87,33 +87,24 @@ jobs:
         if: steps.meta.outputs.should_release == 'true'
         run: cargo build --release --locked
 
+      - name: Ensure Inno Setup is installed
+        if: steps.meta.outputs.should_release == 'true'
+        run: |
+          $iscc = @(
+            (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe",
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
       - name: Package release artifacts
         if: steps.meta.outputs.should_release == 'true'
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $distDir = "dist"
-          $stageDir = Join-Path $distDir "stage"
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-
-          $exeSrc = "target\release\prism-local.exe"
-          if (-not (Test-Path -LiteralPath $exeSrc)) {
-            throw "Release binary not found at $exeSrc"
-          }
-
-          Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $distDir "prism-local.exe") -Force
-          Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $stageDir "prism-local.exe") -Force
-          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stageDir "README.md") -Force
-
-          $zipPath = Join-Path $distDir "prism-local-$tag-windows-x86_64.zip"
-          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
-          Remove-Item -LiteralPath $stageDir -Recurse -Force
-
-          $checksums = @()
-          foreach ($file in @("prism-local-$tag-windows-x86_64.zip", "prism-local.exe")) {
-            $hash = (Get-FileHash -LiteralPath (Join-Path $distDir $file) -Algorithm SHA256).Hash.ToLowerInvariant()
-            $checksums += "$hash  $file"
-          }
-          $checksums | Set-Content -LiteralPath (Join-Path $distDir "SHA256SUMS.txt") -Encoding utf8
+          .\packaging\build-release.ps1 -Tag "${{ steps.meta.outputs.tag }}" -SkipBuild -SkipTests
 
       - name: Publish GitHub Release
         if: steps.meta.outputs.should_release == 'true'
@@ -123,6 +114,7 @@ jobs:
           name: Prism Local ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
+            dist/prism-local-${{ steps.meta.outputs.tag }}-windows-x86_64-setup.exe
             dist/prism-local-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
             dist/prism-local.exe
             dist/SHA256SUMS.txt

@@ -1,0 +1,21 @@
+# `src/views/` — Screen-Level Layouts
+
+Defines the two top-level application screens rendered by `PrismApp`: the project Dashboard and the split-pane LaTeX Workspace.
+
+## Files
+
+- **`mod.rs`**: Exports `dashboard` and `workspace`.
+- **`dashboard.rs`**: Project browser screen (`render_dashboard`, `render_dashboard_overlays`, `menu_row`):
+  - Renders header, search/sort/view-mode controls (list vs grid), project cards/rows, project actions (open, rename, duplicate, export, delete), and settings trigger.
+  - Overlay modals/menus are rendered via `render_dashboard_overlays` above the base screen.
+- **`workspace.rs`**: Active project workspace (`render_workspace`, `render_workspace_overlays`, `zoom_step`):
+  - Coordinates the collapsible file/outline/AI sidebar, multi-tab code editor + pending AI diff review + floating `ai_dock`, draggable vertical splitters (`SplitterKind`), right-side PDF preview (`pdf_preview`) or `tools_panel`, and fullscreen preview mode (`F11`).
+  - Overlay popups (menus, export/new-file/rename modals, settings) are rendered via `render_workspace_overlays`.
+
+## Conventions
+
+- Keep heavy widget internals in `src/components/` and state mutations in `src/app.rs`; `views/` should compose layout chrome, wire closures to `PrismApp` methods, and delegate sub-panels to `components/`.
+
+## Maintenance Rule
+
+Update this `AGENTS.md` (and `src/AGENTS.md` if modules change) whenever screen layouts or overlay routing change in `src/views/`.

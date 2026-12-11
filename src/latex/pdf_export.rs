@@ -1843,7 +1843,7 @@ pub fn export_project_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::EXAMPLE_MAIN_TEX;
+    use crate::services::storage::EXAMPLE_MAIN_TEX;
 
     const SAMPLE_RESUME_TEX: &str = r#"\documentclass[letterpaper,10pt]{article}
 
